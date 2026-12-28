@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { canSeeLoad, command, Ctx, id, measured, MODES, optDay, optId, optNum, Problem, r2, text, today, when, type User } from "../core";
-import { query, type Q, type Row } from "../db";
-import { judge, readMessage, type Asked, type Candidate, type Judgement, type Reading, type ReadBy } from "../ai/reader";
+import { canSeeLoad, command, Ctx, id, measured, MODES, optDay, optId, optNum, Problem, r2, SYSTEM, inr, text, today, when, type User } from "../core";
+import { query, tx, type Q, type Row } from "../db";
+import { givesOrders, judge, readMessage, readOffline, splitLoads, type Asked, type Candidate, type Judgement, type Reading, type ReadBy } from "../ai/reader";
 import { linkRun, outgoingProblems, ruleWork, TEAM, type AgentKey, type Stamp } from "../ai/team";
 import { UNITS } from "../catalog";
 import { convert, qty, quantityText } from "../words";
@@ -20,9 +20,11 @@ export async function storeMessage(q: Q, m: Incoming, by: User): Promise<{ id: n
     const [old] = await q("select id from messages where channel=$1 and external_id=$2", [m.channel, m.external_id]);
     if (old) return { id: old.id, repeat: true };
   }
-  const addr = (m.sender_address ?? "").trim().toLowerCase(), digits = addr.replace(/\D/g, "").slice(-10);
-  const [vendor] = m.vendor_id ? [{ id: m.vendor_id }] : await q("select id from vendors where status='active' and ((email<>'' and lower(email)=$1) or (length($2)=10 and right(regexp_replace(phone,'\\D','','g'),10)=$2) or lower(name)=lower($3)) limit 1", [addr, digits, m.sender_name ?? ""]);
-  const [partner] = vendor ? [] : await q("select id from partners where (email<>'' and lower(email)=$1) or (length($2)=10 and right(regexp_replace(phone,'\\D','','g'),10)=$2) or lower(name)=lower($3) limit 1", [addr, digits, m.sender_name ?? ""]);
+  const addr = (m.sender_address ?? "").trim().toLowerCase(), digits = addr.includes("@") ? "" : addr.replace(/\D/g, "").slice(-10);
+  // Anyone can write any name. A name alone counts only when the message has no address, or we hold none for that company; otherwise a stranger could get a vendor's answers.
+  const byName = "(lower(name)=lower($3) and ($1='' or (email='' and phone='')))";
+  const [vendor] = m.vendor_id ? [{ id: m.vendor_id }] : await q("select id from vendors where status='active' and ((email<>'' and lower(email)=$1) or (length($2)=10 and right(regexp_replace(phone,'\\D','','g'),10)=$2) or " + byName + ") limit 1", [addr, digits, m.sender_name ?? ""]);
+  const [partner] = vendor ? [] : await q("select id from partners where (email<>'' and lower(email)=$1) or (length($2)=10 and right(regexp_replace(phone,'\\D','','g'),10)=$2) or " + byName + " limit 1", [addr, digits, m.sender_name ?? ""]);
   const [driver] = vendor || partner || digits.length !== 10 ? [] : await q("select id, partner_id, load_id from legs where status in ('released','moving','held') and right(regexp_replace(driver_phone,'\\D','','g'),10)=$1 order by id desc limit 1", [digits]);
   const [rule] = await q("select params from rules where key='reply_time'");
   // A sender's clock can be wrong. A message can't have arrived in the future, or it would never count as late.
@@ -40,7 +42,7 @@ export async function storeMessage(q: Q, m: Incoming, by: User): Promise<{ id: n
 export async function saveFile(q: Q, f: { name: string; mime: string; data: Buffer }, o: { message_id?: number; load_id?: number; kind?: string; by: number | null }) {
   const { createHash } = await import("node:crypto");
   const [r] = await q("insert into files(name, mime, size, sha256, data, message_id, load_id, kind, uploaded_by) values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id",
-    [f.name.replace(/[\r\n"\\/]/g, "_").slice(0, 180), f.mime, f.data.length, createHash("sha256").update(f.data).digest("hex"), f.data, o.message_id ?? null, o.load_id ?? null, o.kind ?? "attachment", o.by]);
+    [f.name.replace(/[\x00-\x1f"\\/]/g, "_").slice(0, 180), f.mime.replace(/[^\w.+/-]/g, "").slice(0, 120) || "application/octet-stream", f.data.length, createHash("sha256").update(f.data).digest("hex"), f.data, o.message_id ?? null, o.load_id ?? null, o.kind ?? "attachment", o.by]);
   return r.id as number;
 }
 
@@ -62,7 +64,8 @@ command({
     const m = await c.message(a.id, true);
     const u = await c.one("select name from users where id=$1 and active", [a.user_id], "That person is no longer active.");
     if (m.owner_id && m.owner_id !== c.user.id && !c.can("inbox.assign")) throw new Problem("Someone else has already taken this message.", 409);
-    await c.q("update messages set owner_id=$2 where id=$1", [a.id, a.user_id]);
+    // A message nobody had placed yet belongs from now on to the branch of whoever takes it.
+    await c.q("update messages set owner_id=$2, branch_id=coalesce(branch_id,(select branch_id from users where id=$2)) where id=$1", [a.id, a.user_id]);
     await c.log("message.assigned", "message", a.id, `${u.name} now owns this message`);
   },
 });
@@ -88,15 +91,33 @@ command({
   },
   after: sendAll,
 });
+command({
+  name: "message.check_again", title: "Check and send again", permission: ["inbox.work", "track.update", "partner.manage", "price.quote", "money.invoice"], schema: z.object({ id, body: text(8000).default("") }),
+  async run(c, a) {
+    const m = await c.one("select * from messages where id=$1 and direction='out' for update", [a.id], "That message doesn't exist.");
+    if (m.load_id) await c.load(m.load_id); else if (m.reply_to_id) await c.message(m.reply_to_id); else if (m.created_by !== c.user.id && !c.can("load.view_all")) throw new Problem("That message doesn't exist, or it belongs to another branch.", 404);
+    if (m.delivery !== "not checked") throw new Problem("This message has already been checked.", 409);
+    const body = a.body || m.body, edited = body !== m.body, run = await checkOut(c, { subject: m.subject, purpose: m.purpose, vendor_id: m.vendor_id, partner_id: m.partner_id, name: m.recipient, body, load_id: m.load_id, author: edited ? undefined : AUTHOR[m.purpose], reply_to: m.reply_to_id });
+    await c.q("update messages set body=$2, run_id=$3, delivery='waiting' where id=$1", [a.id, body, run]);
+    await c.log("message.checked", "message", a.id, `${edited ? "Changed a message, had" : "Had"} it checked by the QA agent and sent it on`, { loadId: m.load_id });
+    return { outbox: [a.id] };
+  },
+  after: sendAll,
+});
 /** Messages the agents write themselves. Messages a person writes pass the same privacy check. */
 const AUTHOR: Record<string, AgentKey> = { quote: "pricing", ask_update: "tracking", invoice: "finance" };
-/** Store an outgoing message. It leaves only after the transaction is safely saved. */
-export async function writeOut(c: { q: Q; user: User }, o: { channel: string; to: string; name: string; subject: string; body: string; vendor_id?: number | null; partner_id?: number | null; load_id?: number | null; leg_id?: number | null; enquiry_id?: number | null; reply_to?: number | null; purpose: string; author?: AgentKey }): Promise<number> {
+interface Out { channel: string; to: string; name: string; subject: string; body: string; vendor_id?: number | null; partner_id?: number | null; load_id?: number | null; leg_id?: number | null; enquiry_id?: number | null; reply_to?: number | null; purpose: string; author?: AgentKey }
+/** The QA agent looks at an outgoing message. deliver() sends nothing without the record made here. */
+async function checkOut(c: { q: Q; user: User }, o: Omit<Out, "channel" | "to">): Promise<number | null> {
   const author = o.author ?? AUTHOR[o.purpose], problems = await outgoingProblems(c.q, { ...o, own: !!author });
-  // Every outgoing message leaves a QA record, and deliver() sends nothing without one.
   const kinds: [string, RegExp][] = [["No other vendor, client or enquiry is named", /vendor|client|others/], ["Nothing about cost, margin or profit", /cost|price/], ["Nothing is missing from the text", /missing|empty/]];
   const { run } = await ruleWork(c.q, { agent: author ?? "qa", task: `${author ? "Wrote" : "Checked a person's message:"} "${o.subject.slice(0, 100)}"`, load_id: o.load_id, message_id: o.reply_to, user_id: c.user.id, checks: [...kinds.map(([name, re]) => ({ name, test: () => problems.find((p) => re.test(p)) })), { name: "Nothing else was found", test: () => problems.find((p) => !kinds.some(([, re]) => re.test(p))) }] });
   if (problems.length) throw new Problem(`The QA agent stopped this message. ${problems[0]} Change the text and try again.`, 409, { held: true, problems });
+  return run;
+}
+/** Store an outgoing message. It leaves only after the transaction is safely saved. */
+export async function writeOut(c: { q: Q; user: User }, o: Out): Promise<number> {
+  const run = await checkOut(c, o);
   const channel = ["email", "whatsapp"].includes(o.channel) ? o.channel : o.to.includes("@") ? "email" : o.to ? "whatsapp" : "phone";
   const [r] = await c.q("insert into messages(channel, direction, sender_name, sender_address, recipient, subject, body, vendor_id, partner_id, load_id, leg_id, enquiry_id, reply_to_id, purpose, status, delivery, created_by, run_id) values ($1,'out',$2,'',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'sent','waiting',$13,$14) returning id",
     [channel, c.user.name, o.to, o.subject, o.body, o.vendor_id ?? null, o.partner_id ?? null, o.load_id ?? null, o.leg_id ?? null, o.enquiry_id ?? null, o.reply_to ?? null, o.purpose, c.user.id || null, run]);
@@ -134,17 +155,44 @@ export async function missingFrom(q: Q, f: Partial<Filled>): Promise<string[]> {
 command({
   name: "message.read", title: "Read a message", permission: "inbox.work", schema: z.object({ id }),
   async prepare(a, u) {
-    const m = await new Ctx(query, u).message(a.id);
-    return readMessage(m.subject, `${m.body}\n${await attachedText(a.id)}`, today(), a.id, u.id);
+    const m = await new Ctx(query, u).message(a.id), w = await wordsOf(m);
+    return { ...(await readMessage(w.subject, w.body, today(), a.id, u.id)), words: w };
   },
-  async run(c, a, p: { reading: Reading; by: ReadBy; stamp?: Stamp }) {
-    await c.message(a.id, true);
-    const fields = await toFields(c.q, p.reading), missing = await missingFrom(c.q, fields);
-    const extraction = { kind: p.reading.kind, company: p.reading.company, by: p.by, stamp: p.stamp, fields, missing };
+  async run(c, a, p: { reading: Reading; by: ReadBy; stamp?: Stamp; words: Words }) {
+    const m = await c.message(a.id, true), extraction = await extracted(c.q, p, p.words);
     await c.q("update messages set extraction=$2, owner_id=coalesce(owner_id,$3) where id=$1", [a.id, JSON.stringify(extraction), c.user.id]);
+    if (!m.enquiry_id) await storeParts(c.q, { ...m, owner_id: m.owner_id ?? c.user.id }, p.words);
     return extraction;
   },
 });
+/** The words of a message as the agents read them. `rest` holds the texts of further, separate loads the same message asks for. */
+export interface Words { subject: string; body: string; rest: string[]; more: number; orders: boolean }
+const PARTS_MAX = 20, isPart = (m: Row) => String(m.external_id ?? "").startsWith("part/");
+export async function wordsOf(m: Row): Promise<Words> {
+  const body = `${m.body}\n${await attachedText(m.id)}`, full = `${m.subject}\n${body}`, orders = givesOrders(full);
+  const whole = isPart(m) || m.partner_id || readOffline(full, today()).kind !== "enquiry" ? [] : splitLoads(full);
+  return whole.length > 1 ? { subject: "", body: whole[0], rest: whole.slice(1, PARTS_MAX), more: Math.max(0, whole.length - PARTS_MAX), orders } : { subject: m.subject, body, rest: [], more: 0, orders };
+}
+/** What is kept with a message once it has been read. */
+export async function extracted(q: Q, p: { reading: Reading; by: ReadBy; stamp?: Stamp }, w: Words) {
+  const fields = await toFields(q, p.reading), missing = await missingFrom(q, fields);
+  return { kind: p.reading.kind, company: p.reading.company, by: p.by, stamp: p.stamp, fields, missing, ...(w.rest.length ? { text: w.body, more: w.more } : {}), ...(w.orders ? { orders: true } : {}) };
+}
+/** One message, several separate loads: the message itself stands for the first, and each other load gets its own entry in the inbox, in the sender's words. Reading twice never makes them twice. */
+export async function storeParts(q: Q, m: Row, w: Words): Promise<number[]> {
+  const out: number[] = []; if (!w.rest.length) return out;
+  const digits = (t: string) => new Set(t.match(/\d+/g) ?? []), all = [w.body, ...w.rest];
+  const bad = await ruleWork(q, { agent: "intake", task: `Found ${all.length + w.more} separate loads in one message`, trace: `message:${m.id}`, message_id: m.id, checks: [
+    { name: "Every part has words of its own", test: () => new Set(all).size < all.length && "Two parts are the same." },
+    { name: "Nothing was made up", test: () => { const said = digits(`${m.subject}\n${m.body}`); return !m.attachments?.length && all.some((t) => [...digits(t)].some((d) => !said.has(d))) && "A part holds a number that is not in the message."; } }] });
+  if (bad.length) return out;
+  for (const [i, body] of w.rest.entries()) {
+    const [r] = await q(`insert into messages(channel, account, external_id, sender_name, sender_address, recipient, subject, body, vendor_id, branch_id, owner_id, received_at, reply_by) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) on conflict (channel, external_id) where external_id is not null do nothing returning id`,
+      [m.channel, m.account, `part/${m.id}/${i + 2}`, m.sender_name, m.sender_address, m.recipient, m.subject, body, m.vendor_id, m.branch_id, m.owner_id, m.received_at, m.reply_by]);
+    if (r) out.push(r.id);
+  }
+  return out;
+}
 /** Text from plain files and spreadsheets. Pictures and PDFs stay attached for a person to open. */
 export async function attachedText(messageId: number): Promise<string> {
   const files = await query("select name, mime, data from files where message_id=$1", [messageId]);
@@ -170,10 +218,10 @@ async function candidates(q: Q, f: { dest_id: number | null; cargo_type_id: numb
   // Claude reads full enquiries, so it sees every open load up to a sensible size. Above that, the nearest routes and cargo come first.
   const rows = await q(
     `select l.*, ct.name cargo_type, o.name origin, d.name destination,
-       (select jsonb_agg(jsonb_build_object('t', e.cargo_text||' '||left(e.raw_text,900), 'a', e.answers)) from (select * from enquiries where load_id=l.id and id<>$4 and status<>'withdrawn' order by id limit 6) e) texts
+       (select jsonb_agg(jsonb_build_object('t', e.cargo_text||' '||left(e.raw_text,900), 'a', e.answers)) from (select * from enquiries where load_id=l.id and id<>$4 and status<>'withdrawn' and closed_from='' order by id limit 6) e) texts
      from loads l left join cargo_types ct on ct.id=l.cargo_type_id left join locations o on o.id=l.origin_id left join locations d on d.id=l.dest_id
      where l.stage = any($1) and l.parent_id is null and l.created_at > now() - interval '120 days'
-       and not (l.id = (select load_id from enquiries where id=$4) and not exists (select 1 from enquiries x where x.load_id=l.id and x.id<>$4 and x.status<>'withdrawn')) -- a load made from this enquiry alone would always match itself
+       and not (l.id = (select load_id from enquiries where id=$4) and not exists (select 1 from enquiries x where x.load_id=l.id and x.id<>$4 and x.status<>'withdrawn' and x.closed_from='')) -- a load made from this enquiry alone would always match itself
      order by (l.dest_id is not distinct from $2)::int + (l.cargo_type_id is not distinct from $3)::int desc, l.id desc limit 150`, [OPEN, f.dest_id, f.cargo_type_id, exceptEnquiry]);
   const past = await q(`select m.verdict, m.status, m.decision_reason, left(e.cargo_text,120) a, left(l.title,120) b from matches m join enquiries e on e.id=m.enquiry_id join loads l on l.id=m.load_id where m.status in ('same','different') and m.decided_by is not null order by m.decided_at desc limit 30`);
   return {
@@ -186,16 +234,30 @@ async function names(q: Q, f: { cargo_type_id: number | null; origin_id: number 
   return r;
 }
 /** The view of the duplicate agent. A view formed when the message arrived is used again, as long as neither the details nor the open loads have changed since. */
-export async function think(f: any, exceptEnquiry = 0, userId: number | null = null): Promise<Judgement & { key: string }> {
+export async function think(f: any, exceptEnquiry = 0, userId: number | null = null): Promise<Judgement & { key: string; seen?: string[] }> {
   const n = await names(query, f), { list, past } = await candidates(query, f, exceptEnquiry);
-  const [m] = f.message_id ? await query("select subject, body, extraction->'ahead'->'duplicate' early from messages where id=$1", [f.message_id]) : [], raw = m ? `${m.subject}\n${m.body}`.trim() : f.raw_text ?? "";
+  const [m] = f.message_id ? await query("select subject, body, extraction->>'text' one, extraction->'ahead'->'duplicate' early from messages where id=$1", [f.message_id]) : [], raw = m ? m.one ?? `${m.subject}\n${m.body}`.trim() : f.raw_text ?? "";
   // The nearest loads come first, so a very long list loses only the least likely ones.
   for (let room = 200_000, i = 0; i < list.length; i++) if ((room -= JSON.stringify(list[i]).length) < 0) { list.length = i; break; }
   const asked: Asked = { cargo_type: n.t, cargo_text: f.cargo_text, raw, quantity: f.quantity, unit: f.unit, origin: n.o ?? (f.origin_text || null), destination: n.d ?? (f.dest_text || null), ready_on: f.ready_on, answers: f.answers ?? {} };
   const vendors = (await query("select name from vendors")).map((v) => v.name as string);
-  const key = createHash("sha256").update(JSON.stringify([asked, list])).digest("hex").slice(0, 32); if (m?.early?.key === key) return m.early;
+  const key = createHash("sha256").update(JSON.stringify([asked, list])).digest("hex").slice(0, 32); const seen = list.map((l) => l.ref); if (m?.early?.key === key) return { ...m.early, seen };
   const view = await judge(asked, list, past, { vendors, message_id: f.message_id, user_id: userId, trace: f.message_id ? `message:${f.message_id}` : undefined });
-  return { ...view, key };
+  return { ...view, key, seen };
+}
+/** Two people can add the same shipment at the same moment, when neither load exists yet for the other to find. So right after saving, the enquiry is compared once more when loads have appeared that the duplicate agent had not seen. */
+async function compareNew(enquiryId: number, seen: string[], userId: number | null, since = "15 minutes"): Promise<Row | null> {
+  const [e] = await query("select e.*, l.stage from enquiries e join loads l on l.id=e.load_id where e.id=$1", [enquiryId]); if (!e || !["enquiry", "quoted"].includes(e.stage)) return null;
+  const [{ n }] = await query("select count(*) n from loads l where l.created_at>now()-$4::interval and l.id<>$1 and l.parent_id is null and l.stage=any($2) and l.ref<>all($3)", [e.load_id, OPEN, seen, since]); if (!n) return null;
+  const j = await think(e, e.id, userId); if (!j.load_ref || j.verdict === "different" || seen.includes(j.load_ref)) return null;
+  return tx(async (q) => {
+    await q("select pg_advisory_xact_lock(74121)");
+    const c = new Ctx(q, { ...SYSTEM, id: userId ?? 0 }), now = await c.one("select * from enquiries where id=$1 for update", [enquiryId]);
+    if ((await q("select 1 from loads where id=$1 and ref=$2", [now.load_id, j.load_ref])).length) return null;
+    // The other side may have found this one first. One question is enough.
+    if ((await q("select 1 from matches m join enquiries x on x.id=m.enquiry_id join loads t on t.ref=$2 where m.status='open' and x.load_id=t.id and m.load_id=$1", [now.load_id, j.load_ref])).length) return null;
+    return recordJudgement(c, now, j);
+  });
 }
 
 /** The weight and volume of a quantity: what was stated, or the quantity itself when it is already a weight or a volume. */
@@ -205,7 +267,7 @@ export function measures(e: { quantity?: number | null; unit: string; weight_t?:
 }
 /** The weight and volume of another quantity of the same load. A load's weight belongs to one quantity: the confirmed one, or the one its enquiry stated. */
 export async function measuresFor(q: Q, l: Row, quantity: number): Promise<{ weight_t: number | null; volume_cbm: number | null }> {
-  const own = measures({ quantity, unit: l.unit }), es = l.qty_confirmed != null || !l.id ? [] : await q("select quantity, unit, weight_t, volume_cbm from enquiries where load_id=$1 and quantity is not null and status<>'withdrawn' order by id", [l.id]);
+  const own = measures({ quantity, unit: l.unit }), es = l.qty_confirmed != null || !l.id ? [] : await q("select quantity, unit, weight_t, volume_cbm from enquiries where load_id=$1 and quantity is not null and status<>'withdrawn' and closed_from='' order by id", [l.id]);
   const scale = (key: "weight_t" | "volume_cbm") => {
     const now = l[key]; if (now == null) return null;
     const from = es.find((e) => e[key] === now), of = l.qty_confirmed ?? (from && convert(from.quantity, from.unit, l.unit)) ?? l.qty_max;
@@ -235,7 +297,7 @@ export async function attachToLoad(c: Ctx, e: Row, loadId: number) {
 /** The honest range: the most any one vendor said, up to the sum of all of them. Only a person can settle it. */
 export async function refreshQuantity(c: { q: Q }, loadId: number) {
   const [l] = await c.q("select unit, qty_confirmed, weight_t, volume_cbm from loads where id=$1", [loadId]);
-  const es = await c.q("select distinct on (vendor_id) vendor_id, quantity, unit, weight_t, volume_cbm from enquiries where load_id=$1 and status<>'withdrawn' and quantity is not null order by vendor_id, id desc", [loadId]);
+  const es = await c.q("select distinct on (vendor_id) vendor_id, quantity, unit, weight_t, volume_cbm from enquiries where load_id=$1 and status<>'withdrawn' and closed_from='' and quantity is not null order by vendor_id, id desc", [loadId]);
   const vals = es.map((e) => convert(e.quantity, e.unit, l.unit)).filter((v): v is number => v != null);
   if (!vals.length) return;
   const max = Math.max(...vals), same = vals.every((v) => Math.abs(v - vals[0]) < 1e-9), sum = r2(vals.reduce((a, b) => a + b, 0));
@@ -272,23 +334,24 @@ export async function recordJudgement(c: Ctx, e: Row, j: Judgement): Promise<Row
 command({
   name: "enquiry.create", title: "Create an enquiry", permission: "inbox.work", schema: createSchema,
   prepare: (a, u) => think(a, 0, u.id),
-  async run(c, a, j: Judgement) {
+  async after(r, u) { const m = await compareNew(r.id, r.seen, u.id); delete r.seen; if (m) r.match = m; },
+  async run(c, a, j: Judgement & { seen?: string[] }) {
     let readBy = "person";
     if (a.message_id) {
       const m = await c.message(a.message_id, true);
       if (m.enquiry_id) throw new Problem("Someone has already made an enquiry from this message.", 409);
-      a.raw_text ||= `${m.subject}\n${m.body}`.trim(); readBy = m.extraction?.by ?? "person";
+      a.raw_text ||= m.extraction?.text ?? `${m.subject}\n${m.body}`.trim(); readBy = m.extraction?.by ?? "person";
     }
     const e = await insertEnquiry(c, a, readBy);
     if (a.message_id) {
-      await c.q("update messages set enquiry_id=$2, vendor_id=$3, status='enquiry', owner_id=coalesce(owner_id,$4) where id=$1", [a.message_id, e.id, e.vendor_id, c.user.id]);
+      await c.q("update messages set enquiry_id=$2, vendor_id=$3, status='enquiry', owner_id=coalesce(owner_id,$4), branch_id=coalesce(branch_id,$5) where id=$1", [a.message_id, e.id, e.vendor_id, c.user.id, c.user.branch_id]);
     }
     // The enquiry always gets a load at once, so a quote never waits for a decision about duplicates.
     const load = await newLoad(c, e), match = await recordJudgement(c, { ...e, load_id: load.id }, j);
     // The load keeps the whole trail, from the moment the message was read.
     if (a.message_id) await c.q("update agent_runs set load_id=$2 where trace=$1 and load_id is null", [`message:${a.message_id}`, load.id]);
     await c.log("enquiry.created", "enquiry", e.id, `Enquiry ${e.ref} created`, { loadId: load.id, data: { judged_by: j.by, verdict: j.verdict, near: match.load_ref } });
-    return { id: e.id, ref: e.ref, load_id: load.id, load_ref: load.ref, missing: e.missing, match };
+    return { id: e.id, ref: e.ref, load_id: load.id, load_ref: load.ref, missing: e.missing, match, seen: j.seen ?? [] };
   },
 });
 command({
@@ -301,7 +364,7 @@ command({
     const f = { ...a, vendor_id: a.vendor_id ?? e.vendor_id }, missing = await missingFrom(c.q, f as any);
     await c.q(`update enquiries set missing=$2, updated_at=now(), ${COLS.map((k, i) => `${k}=$${i + 3}`).join(", ")} where id=$1`, [a.id, JSON.stringify(missing), ...COLS.map((k) => (k === "answers" ? JSON.stringify(f.answers) : (f as any)[k]))]);
     if (e.load_id) {
-      const [{ n }] = await c.q("select count(*) n from enquiries where load_id=$1 and status<>'withdrawn'", [e.load_id]);
+      const [{ n }] = await c.q("select count(*) n from enquiries where load_id=$1 and status<>'withdrawn' and closed_from=''", [e.load_id]);
       // While it is the only enquiry, the load simply follows it. Afterwards empty details are filled but nothing is overwritten.
       const m = measures(f as any);
       const set = (k: string) => (n === 1 ? `coalesce($v, ${k})` : `coalesce(${k}, $v)`), ks = ["cargo_type_id", "origin_id", "dest_id", "ready_on", "deliver_by", "weight_t", "volume_cbm", "packages"];
@@ -421,12 +484,7 @@ command({
     const [{ n }] = await c.q("select count(*) n from enquiries where load_id=$1", [l.id]);
     if (n < 2) throw new Problem("This is the only enquiry on the load.", 409);
     e.status = "new"; await c.q("update enquiries set status='new' where id=$1", [e.id]);
-    const fresh = await newLoad(c, e), [first] = await c.q("select * from enquiries where load_id=$1 and quantity is not null and status<>'withdrawn' order by id limit 1", [l.id]);
-    // Weight and quantity were worked out with this enquiry included, so they start again from the ones that stay.
-    const own = first ? measures(first as any) : { w: null, v: null };
-    await c.q("update loads set qty_confirmed=null, weight_t=$2, volume_cbm=$3 where id=$1", [l.id, own.w, own.v]); await refreshQuantity(c, l.id);
-    if (l.qty_confirmed != null) c.warnings.push(`The confirmed quantity of ${l.ref} included this enquiry. Confirm it again.`);
-    const left = await c.load(l.id); await quoteWarning(c, left); await refit(c, left);
+    const fresh = await newLoad(c, e); await recount(c, l, "included");
     await c.q("update quote_recipients set response='declined', response_note='Moved to a separate load' where enquiry_id=$1 and response='waiting'", [e.id]);
     await c.log("load.separated", "load", l.id, `${e.ref} moved out to its own load ${fresh.ref}`, { loadId: l.id, reason: a.why });
     return { load_id: fresh.id, load_ref: fresh.ref };
@@ -512,28 +570,91 @@ command({
     return { refs };
   },
 });
+/** Ends a load and everything on it that has not happened yet. */
+async function endLoad(c: Ctx, l: Row, as: "lost" | "cancelled", why: string) {
+  await c.q("update loads set stage=$2, lost_reason=$3, closed_at=now(), updated_at=now() where id=$1 or (parent_id=$1 and stage<>'cancelled')", [l.id, as, why]);
+  await c.q("update enquiries set status='lost', closed_from=status, closed_reason=$2, updated_at=now() where load_id=$1 and status not in ('withdrawn','lost')", [l.id, why]);
+  await c.q("update bookings set status='cancelled' where load_id=$1 and status='active'", [l.id]);
+  await letGo(c, l.id, "The load ended");
+  await c.q("update matches set status='superseded' where status='open' and (load_id=$1 or enquiry_id in (select id from enquiries where load_id=$1))", [l.id]);
+  await c.q("update quotes set status='expired' where load_id=$1 and status in ('ready','sent')", [l.id]);
+  await c.log(`load.${as}`, "load", l.id, `${l.ref} ${as}`, { loadId: l.id, reason: why });
+  // An invoice nobody has paid would otherwise be chased for ever. A part paid one keeps only what was paid.
+  await c.q("update invoices set status='cancelled' where load_id=$1 and status='open' and paid=0", [l.id]);
+  for (const i of await c.q("select * from invoices where load_id=$1 and status='open'", [l.id])) { const { creditNote } = await import("./money"); await creditNote(c, i, r2(i.total - i.credited - i.paid), "The load was cancelled"); }
+  if (l.parent_id) { const { bumpParent } = await import("./moving"); await bumpParent(c, l); }
+}
 command({
-  name: "load.end", title: "End a load", permission: "load.close", schema: z.object({ id, as: z.enum(["lost", "cancelled"]), why: text(300).min(3, "Say why. This helps you win the next one.") }),
+  name: "load.end", title: "End a load", permission: "load.close", schema: z.object({ id, as: z.enum(["lost", "cancelled"]), why: text(300).min(3, "Say why. This helps you win the next one."), charge: optNum }),
   async run(c, a) {
-    const l = await c.load(a.id, true);
+    const l = await c.load(a.id, true), fee = r2(a.charge ?? 0);
     if (["delivered", "invoiced", "closed", "lost", "cancelled"].includes(l.stage)) throw new Problem("This load is already finished.", 409);
     const [{ n }] = await c.q("select count(*) n from legs where (load_id=$1 or load_id in (select id from loads where parent_id=$1)) and status in ('released','moving','held')", [a.id]);
-    if (n) throw new Problem("Cargo is moving. Finish or stop the legs first.", 409);
+    if (n) throw new Problem("Cargo is moving. Finish the leg first, or mark it as returned.", 409);
     if ((await c.q("select 1 from loads where parent_id=$1 and stage in ('delivered','invoiced','closed') limit 1", [a.id])).length) throw new Problem("Some batches have already been delivered. Cancel the batches that won't move instead.", 409);
     if (a.as === "lost" && !["enquiry", "quoted"].includes(l.stage)) throw new Problem("A booked load can be cancelled, not lost.", 409);
-    await c.q("update loads set stage=$2, lost_reason=$3, closed_at=now(), updated_at=now() where id=$1 or (parent_id=$1 and stage<>'cancelled')", [a.id, a.as, a.why]);
-    await c.q("update enquiries set status='lost', updated_at=now() where load_id=$1 and status not in ('withdrawn')", [a.id]);
-    await c.q("update bookings set status='cancelled' where load_id=$1 and status='active'", [a.id]);
-    await letGo(c, a.id, "The load ended");
-    await c.q("update matches set status='superseded' where status='open' and (load_id=$1 or enquiry_id in (select id from enquiries where load_id=$1))", [a.id]);
-    await c.q("update quotes set status='expired' where load_id=$1 and status in ('ready','sent')", [a.id]);
-    await c.log(`load.${a.as}`, "load", a.id, `${l.ref} ${a.as}`, { loadId: a.id, reason: a.why });
-    // An invoice nobody has paid would otherwise be chased for ever.
-    await c.q("update invoices set status='cancelled' where load_id=$1 and status='open' and paid=0", [a.id]);
-    if (l.parent_id) { const { bumpParent } = await import("./moving"); await bumpParent(c, l); }
+    if (fee && (l.parent_id || !l.booked_at || !l.vendor_id)) throw new Problem(l.parent_id ? "Charge for the cancellation on the whole load, not on a batch." : "Only a booked load can have a cancellation charge.");
+    await endLoad(c, l, a.as, a.why);
     const [{ p }] = await c.q("select coalesce(sum(paid),0) p from invoices where load_id=$1 and status<>'cancelled'", [a.id]);
+    if (fee) {
+      await c.q("insert into charges(load_id, kind, amount, bill_vendor, note, created_by) values ($1,'Cancellation',$2,true,$3,$4)", [l.id, fee, a.why.slice(0, 300), c.user.id]);
+      await c.log("charge.added", "load", l.id, `${l.ref}: cancellation charge ${inr(fee)}, to be billed to the vendor`, { loadId: l.id, reason: a.why });
+      if (!c.can("money.invoice")) { c.warnings.push("Accounts can now invoice the cancellation charge."); return { charged: fee }; }
+      const { invoiceCharges } = await import("./money"); return { charged: fee, invoice: (await invoiceCharges(c, l)).ref };
+    }
     if (p > 0) c.warnings.push("Money has already been received for this load. Ask accounts about a refund.");
   },
+});
+
+/* ---------------------------------- Closing and reopening one enquiry ---------------------------------- */
+const OPEN_ENQUIRY = ["new", "matched", "quoted"];
+/** One enquiry joined or left a load. Its weight and quantity were worked out with all of them, so they start again from the ones that count now. */
+async function recount(c: Ctx, l: Row, how: "included" | "left out") {
+  const [first] = await c.q("select * from enquiries where load_id=$1 and quantity is not null and status<>'withdrawn' and closed_from='' order by id limit 1", [l.id]), own = first ? measures(first as any) : { w: null, v: null };
+  await c.q("update loads set qty_confirmed=null, qty_min=null, qty_max=null, weight_t=$2, volume_cbm=$3 where id=$1", [l.id, own.w, own.v]); await refreshQuantity(c, l.id);
+  if (l.qty_confirmed != null) c.warnings.push(`The confirmed quantity of ${l.ref} ${how} this enquiry. Confirm it again.`);
+  const now = await c.load(l.id); await quoteWarning(c, now); await refit(c, now);
+}
+command({
+  name: "enquiry.close", title: "Close an enquiry", permission: "inbox.work", schema: z.object({ id, as: z.enum(["withdrawn", "lost"]), why: text(300).min(3, "Say why. This helps you win the next one.") }),
+  async run(c, a) {
+    const { load_id } = await c.one("select load_id from enquiries where id=$1", [a.id]), l = await c.load(load_id, true), e = await c.one("select e.*, v.name vendor from enquiries e left join vendors v on v.id=e.vendor_id where e.id=$1 for update of e", [a.id]);
+    if (e.load_id !== l.id) throw new Problem("This enquiry has just moved to another load. Open it again.", 409);
+    if (e.status === "won") throw new Problem("This enquiry is booked. Cancel the booking on the load instead.", 409);
+    if (!OPEN_ENQUIRY.includes(e.status)) throw new Problem("This enquiry is already closed.", 409);
+    await c.q("update enquiries set status=$2, closed_from=$3, closed_reason=$4, updated_at=now() where id=$1", [e.id, a.as, e.status, a.why]);
+    await c.q("update matches set status='superseded' where status='open' and enquiry_id=$1", [e.id]);
+    await c.q("update quote_recipients set response='declined', response_note=$2, responded_at=now() where enquiry_id=$1 and response in ('waiting','negotiating')", [e.id, a.why]);
+    if (e.message_id) await closeAlert(c, `reply:${e.message_id}`, "The enquiry was closed");
+    await c.log(`enquiry.${a.as}`, "enquiry", e.id, `${e.ref} from ${e.vendor ?? "a vendor"} ${a.as === "lost" ? "closed as lost" : "withdrawn"}`, { loadId: l.id, reason: a.why });
+    const [{ n }] = await c.q("select count(*) n from enquiries where load_id=$1 and status=any($2)", [l.id, OPEN_ENQUIRY]);
+    if (!["enquiry", "quoted"].includes(l.stage)) return { load_ended: false };
+    if (!n) { await endLoad(c, l, a.as === "lost" ? "lost" : "cancelled", a.why); return { load_ended: true, load_ref: l.ref }; }
+    if (l.preferred_vendor_id && !(await c.q("select 1 from enquiries where load_id=$1 and vendor_id=$2 and status=any($3)", [l.id, l.preferred_vendor_id, OPEN_ENQUIRY])).length) await c.q("update loads set preferred_vendor_id=null where id=$1", [l.id]);
+    await recount(c, l, "included"); return { load_ended: false, left: n };
+  },
+});
+command({
+  name: "enquiry.reopen", title: "Reopen an enquiry", permission: "inbox.work", schema: z.object({ id, why: text(300).min(3, "Say what changed.") }),
+  async run(c, a) {
+    const { load_id } = await c.one("select load_id from enquiries where id=$1", [a.id]), l = await c.load(load_id, true), e = await c.one("select * from enquiries where id=$1 for update", [a.id]);
+    if (e.load_id !== l.id) throw new Problem("This enquiry has just moved to another load. Open it again.", 409);
+    if (!["withdrawn", "lost"].includes(e.status)) throw new Problem("This enquiry is already open.", 409);
+    await c.q("update enquiries set status='matched', closed_from='', closed_reason='', updated_at=now() where id=$1", [e.id]);
+    const early = ["enquiry", "quoted"].includes(l.stage), ended = ["lost", "cancelled"].includes(l.stage) && !l.parent_id && !String(l.lost_reason).startsWith("Joined to ") && !(await c.q("select 1 from bookings where load_id=$1 limit 1", [l.id])).length;
+    if (early || ended) {
+      // Old quotes have ended with the load, so it starts again from the enquiry.
+      if (ended) { await c.q("update loads set stage='enquiry', lost_reason='', closed_at=null, updated_at=now() where id=$1", [l.id]); await c.log("load.reopened", "load", l.id, `${l.ref} opened again`, { loadId: l.id, reason: a.why }); }
+      else if ((await c.q("select 1 from quote_recipients r join quotes q on q.id=r.quote_id where r.enquiry_id=$1 and q.status='sent'", [e.id])).length) await c.q("update enquiries set status='quoted' where id=$1", [e.id]);
+      await c.log("enquiry.reopened", "enquiry", e.id, `${e.ref} opened again`, { loadId: l.id, reason: a.why });
+      await recount(c, l, "left out"); return { id: e.id, load_id: l.id, load_ref: l.ref, fresh: false };
+    }
+    // The old load went to someone else, or was booked and cancelled with its own papers and money. That record stays as it was.
+    e.status = "new"; await c.q("update enquiries set status='new' where id=$1", [e.id]); const fresh = await newLoad(c, e);
+    await c.log("enquiry.reopened", "enquiry", e.id, `${e.ref} opened again as load ${fresh.ref}`, { loadId: l.id, reason: a.why });
+    return { id: e.id, load_id: fresh.id, load_ref: fresh.ref, fresh: true };
+  },
+  async after(r, u) { await compareNew(r.id, [], u.id, "120 days"); },
 });
 command({
   name: "note.add", title: "Add a note", permission: ["load.edit", "load.view", "load.view_all"], schema: z.object({ load_id: id, body: text(4000).min(1, "Write a note.") }),

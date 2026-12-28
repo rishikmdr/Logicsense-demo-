@@ -12,7 +12,7 @@ import { like, num, seesBills } from "./work";
 view("day", ["load.view", "load.view_all", "inbox.view"], async (u) => {
   const s = loadScope(u, "l", 1), n = s.params.length, me = `$${n + 1}`;
   const [messages, missing, matches, quotes, tell, alerts, handovers, team] = await Promise.all([
-    u.permissions.includes("inbox.view") ? query("select id, channel, sender_name, subject, left(body,160) preview, reply_by, received_at, owner_id from messages where direction='in' and status='new' and (owner_id=$1 or (owner_id is null and ($3 or branch_id=$2 or branch_id is null))) order by (owner_id=$1) desc nulls last, reply_by limit 12", [u.id, u.branch_id, u.permissions.includes("load.view_all")]) : [],
+    u.permissions.includes("inbox.view") ? query("select id, channel, sender_name, subject, left(body,160) || case when length(body)>160 then '…' else '' end preview, reply_by, received_at, owner_id from messages where direction='in' and status='new' and (owner_id=$1 or (owner_id is null and ($3 or branch_id=$2 or branch_id is null))) order by (owner_id=$1) desc nulls last, reply_by limit 12", [u.id, u.branch_id, u.permissions.includes("load.view_all")]) : [],
     query(`select e.id, e.ref, e.missing, e.cargo_text, v.name vendor, l.id load_id, l.ref load_ref from enquiries e join loads l on l.id=e.load_id left join vendors v on v.id=e.vendor_id where jsonb_array_length(e.missing)>0 and e.status in ('new','matched') and (e.owner_id=${me} or l.owner_id=${me}) and ${s.sql} order by e.id desc limit 12`, [...s.params, u.id]),
     query(`select m.id, m.summary, m.sureness, e.ref enquiry_ref, x.ref load_ref, l.id load_id from matches m join enquiries e on e.id=m.enquiry_id join loads l on l.id=e.load_id join loads x on x.id=m.load_id where m.status='open' and not m.escalated and (e.owner_id=${me} or l.owner_id=${me}) and ${s.sql} order by m.id limit 12`, [...s.params, u.id]),
     query(`select l.id, l.ref, l.title, q.ref quote_ref, q.valid_until, q.status, (select count(*) from quote_recipients r where r.quote_id=q.id and r.response='waiting') waiting from loads l join quotes q on q.load_id=l.id and q.status in ('ready','sent') where l.stage in ('enquiry','quoted') and (l.owner_id=${me} or l.supervisor_id=${me}) and ${s.sql} order by q.valid_until limit 12`, [...s.params, u.id]),
@@ -53,7 +53,8 @@ view("admin", ["admin.people", "admin.rules", "admin.setup", "admin.connections"
 });
 view("history", "history.view", async (u, p) => {
   const v: unknown[] = [], w = ["true"], add = (sql: string, x: unknown) => { v.push(x); w.push(sql.replaceAll("$?", `$${v.length}`)); };
-  if (!seesBills(u)) w.push("h.entity<>'bill'");
+  if (!seesBills(u)) w.push("h.entity<>'bill'"); // The same rule as the history of a single load.
+  if (!u.permissions.includes("money.view") && !u.permissions.includes("profit.view")) w.push("h.entity<>'invoice' and h.action not like 'charge.%'");
   if (p.q) add("(h.summary ilike $? or h.actor ilike $? or h.reason ilike $?)", like(p.q)); if (p.kind === "overrides") w.push("h.action in ('rule.override','approval.given','approval.refused','approval.asked')"); else if (p.kind === "admin") w.push("h.entity in ('persona','user','rule','settings','key','cargo','branch','place')"); else if (p.kind === "money") w.push("h.entity in ('invoice','bill','quote','booking','claim','rate')");
   if (p.before) add("h.id<$?", num(p.before, 0, 9e15)); return { rows: await query(`select h.id, h.at, h.actor, h.action, h.summary, h.reason, h.load_id from history h where ${w.join(" and ")} order by h.id desc limit ${num(p.limit, 100, 20000)}`, v) };
 });

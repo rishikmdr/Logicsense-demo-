@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import { act, ASHA, booked, booking, cargo, COST, enquiry, FARAH, load, look, NISHA, one, papers, partner, place, planned, query, quoted, raw, refused, rule, sailing, separate, TARA, TO_DUBAI } from "./help";
+import { act, ASHA, booked, booking, cargo, COST, enquiry, FARAH, load, look, NISHA, OMAR, one, papers, partner, place, planned, query, quoted, raw, refused, rule, sailing, separate, TARA, TO_DUBAI } from "./help";
 
 beforeAll(async () => { await query("update vendors set credit_limit=1000000000"); });
 const STONE = { cargo: "Machinery and project cargo", from: "Ludhiana", to: "Chennai", unit: "FRT", answers: { dims: "6 x 2 x 2 m" }, text: "Hydraulic press line, 3 crates" };
@@ -107,4 +107,36 @@ describe("details", () => {
     const [al] = await query("select id from alerts where leg_id=$1 and status<>'resolved'", [l.leg]); await act(FARAH, "alert.take", { id: al.id }); await act(FARAH, "alert.resolve", { id: al.id, how: "New truck sent" }); await refused(act(FARAH, "alert.resolve", { id: al.id, how: "Again" }), 409); await act(TARA, "track.add", { leg_id: l.leg, type: "position", place: "Indore" }); expect((await one("select status from legs where id=$1", [l.leg])).status).toBe("moving");
   });
   it("changing the partner on the road needs a reason, and the new one's papers count", async () => { const l = await planned(); await papers(l.id); await act(TARA, "leg.release", { id: l.leg }); const g = await one("select * from legs where id=$1", [l.leg]), save = { id: g.id, load_id: l.id, mode: "road", from_id: g.from_id, to_id: g.to_id, partner_id: await partner("Highland Transport") }; await refused(act(TARA, "leg.save", save), 428); await act(TARA, "leg.save", save, "Breakdown"); await refused(act(TARA, "leg.save", { ...save, partner_id: await partner("Newroad Transport") }, "Breakdown"), 409, /insurance/i); expect((await one("select agreed_cost c from legs where id=$1", [l.leg])).c).toBe(COST); });
+});
+
+describe("closing and reopening an enquiry", () => {
+  it("the only enquiry takes its load with it, and brings it back", async () => {
+    const l = await quoted(); await refused(act(OMAR, "enquiry.close", { id: l.enquiry, as: "lost", why: "Too expensive" }), 403); await refused(act(TARA, "enquiry.close", { id: l.enquiry, as: "lost", why: "" }), 422);
+    expect(await act(TARA, "enquiry.close", { id: l.enquiry, as: "lost", why: "Lost on price" })).toMatchObject({ load_ended: true }); expect(await load(l.id)).toMatchObject({ stage: "lost", lost_reason: "Lost on price" }); expect(await one("select status, closed_reason, closed_from from enquiries where id=$1", [l.enquiry])).toEqual({ status: "lost", closed_reason: "Lost on price", closed_from: "quoted" });
+    await refused(act(TARA, "enquiry.close", { id: l.enquiry, as: "lost", why: "Again" }), 409); await refused(act(TARA, "quote.send", { id: l.quote, vendor_ids: [1] }), 409);
+    expect(await act(TARA, "enquiry.reopen", { id: l.enquiry, why: "They came back" })).toMatchObject({ load_id: l.id, fresh: false }); expect(await load(l.id)).toMatchObject({ stage: "enquiry", lost_reason: "", closed_at: null, qty_max: 20, weight_t: 20 }); expect((await one("select status from enquiries where id=$1", [l.enquiry])).status).toBe("matched");
+    expect((await query("select action from history where load_id=$1", [l.id])).map((h) => h.action)).toEqual(expect.arrayContaining(["enquiry.lost", "load.lost", "enquiry.reopened", "load.reopened"]));
+  });
+  it("others on the load carry on, with quantities worked out again", async () => {
+    const { a, b } = await pair(60, 45); await act(TARA, "load.join", { from_id: b.load_id, to_ref: a.load_ref, why: "Same press line" }); expect(await load(a.load_id)).toMatchObject({ qty_min: 60, qty_max: 105 });
+    expect(await act(TARA, "enquiry.close", { id: a.id, as: "withdrawn", why: "Changed their mind" })).toEqual({ load_ended: false, left: 1 }); expect(await load(a.load_id)).toMatchObject({ stage: "enquiry", qty_min: 45, qty_max: 45 });
+    await act(TARA, "enquiry.reopen", { id: a.id, why: "Back again" }); expect(await load(a.load_id)).toMatchObject({ qty_min: 60, qty_max: 105 });
+  });
+  it("a booked enquiry can't be closed, and one that lost to another vendor reopens as its own load", async () => {
+    const l = await quoted(), e = await enquiry({ vendor: 2 }); await separate(e.id); await act(TARA, "load.join", { from_id: e.load_id, to_ref: l.ref, why: "Same cargo" }); await act(TARA, "booking.create", booking(l), "Agreed");
+    await refused(act(TARA, "enquiry.close", { id: l.enquiry, as: "withdrawn", why: "Changed their mind" }), 409, /booked/); const r = await act(TARA, "enquiry.reopen", { id: e.id, why: "They have a second lot" }); expect(r.fresh).toBe(true); expect(r.load_id).not.toBe(l.id); expect((await load(l.id)).stage).toBe("booked"); expect(await load(r.load_id)).toMatchObject({ stage: "enquiry", vendor_id: null });
+  });
+});
+describe("two people at the same moment", () => {
+  it("matching enquiries made together are compared with each other", async () => {
+    const same = { cargo: "Machinery and project cargo", from: "Kochi", to: "Raipur", unit: "FRT", quantity: 33, answers: { dims: "4 x 2 x 2 m" }, text: "Cotton ginning machine, 2 crates" };
+    const [a, b] = await Promise.all([enquiry({ ...same, vendor: 6 }), enquiry({ ...same, vendor: 7 })]); const open = await query("select id from matches where status='open' and enquiry_id=any($1) and load_id=any($2)", [[a.id, b.id], [a.load_id, b.load_id]]); expect(open).toHaveLength(1);
+    expect([a.match.load_ref, b.match.load_ref].filter((r) => r === a.load_ref || r === b.load_ref)).toHaveLength(1); expect(a.seen).toBeUndefined();
+  });
+});
+describe("a price typed by hand", () => {
+  it("counts even when it is a few paise from the suggestion", async () => {
+    const e = await enquiry(); await separate(e.id); const q = (price?: number, reason = "") => act(TARA, "quote.create", { load_id: e.load_id, manual_cost: COST, manual_source: "Garuda Roadways", price }, reason), calc = (await q()).total;
+    expect((await q(calc)).total).toBe(calc); await refused(q(calc + 0.5), 428, /reason/); expect((await q(calc + 0.5, "Agreed by phone")).total).toBe(calc + 0.5);
+  });
 });

@@ -6,6 +6,7 @@ import { km, type Pt } from "../geo";
 import { readUpdate, type PartnerUpdate } from "../ai/reader";
 import { checkedList, linkRun, ruleWork, TEAM, type AgentKey } from "../ai/team";
 import { closeAlert, sendAll, writeOut } from "./enquiries";
+import { qty } from "../words";
 
 /* ---------------------------------- Partners ---------------------------------- */
 export async function partnerProblems(q: Q, partnerId: number): Promise<{ stop: string[]; checks: string[] }> {
@@ -130,12 +131,18 @@ command({
     return { id: x.id, status: direct ? "approved" : "proposed" };
   },
 });
+/** Numbers the legs that stay 1, 2, 3 in order. Removed legs go out of the way, to 1001 and up. With `room`, that number is left free for a new leg. */
+async function renumber(c: { q: Q }, loadId: number, room = 0) {
+  const rows = await c.q("select id, status from legs where load_id=$1 order by seq", [loadId]), stay = rows.filter((x) => x.status !== "cancelled"), gone = rows.filter((x) => x.status === "cancelled");
+  await c.q("update legs set seq=seq+100000 where load_id=$1", [loadId]);
+  await c.q("update legs g set seq=n.s from (select unnest($2::int[]) id, unnest($3::int[]) s) n where g.id=n.id and g.load_id=$1", [loadId, [...stay, ...gone].map((x) => x.id), [...stay.map((_, i) => (room && i + 1 >= room ? i + 2 : i + 1)), ...gone.map((_, i) => 1001 + i)]]);
+}
 /** The order number for a new leg: just before the leg that starts where it ends, otherwise last. */
 async function seqFor(c: { q: Q }, loadId: number, toId: number): Promise<number> {
+  await renumber(c, loadId);
   const [next] = await c.q("select seq from legs where load_id=$1 and status='planned' and from_id=$2 order by seq limit 1", [loadId, toId]);
-  if (!next) return (await c.q("select coalesce(max(seq),0)+1 s from legs where load_id=$1", [loadId]))[0].s;
-  await c.q("update legs set seq=seq+1000 where load_id=$1 and seq>=$2", [loadId, next.seq]); await c.q("update legs set seq=seq-999 where load_id=$1 and seq>=1000", [loadId]);
-  return next.seq;
+  if (!next) return (await c.q("select coalesce(max(seq),0)+1 s from legs where load_id=$1 and status<>'cancelled'", [loadId]))[0].s;
+  await renumber(c, loadId, next.seq); return next.seq;
 }
 /** Space approved before the load was booked becomes a leg as soon as the journey is planned. */
 async function placeSpace(c: Ctx, loadId: number) { for (const x of await c.q("select id from allocations where load_id=$1 and status='approved' and leg_id is null order by id", [loadId])) await placeLeg(c, x.id); }
@@ -184,7 +191,7 @@ command({
     await c.load(x.load_id, true);
     if (x.status === "released") throw new Problem("This space was already given back.", 409);
     if (x.leg_status && x.leg_status !== "planned") throw new Problem("The cargo is already moving on it.", 409);
-    await c.q("update allocations set status='released' where id=$1", [a.id]); if (x.leg_id) { await c.q("update legs set status='cancelled', voyage_id=null where id=$1", [x.leg_id]); await deliverIfDone(c, x.load_id); }
+    await c.q("update allocations set status='released' where id=$1", [a.id]); if (x.leg_id) { await c.q("update legs set status='cancelled', voyage_id=null where id=$1", [x.leg_id]); await renumber(c, x.load_id); await deliverIfDone(c, x.load_id); }
     await c.log("space.released", "voyage", x.voyage_id, `${x.ref} taken off ${x.name}`, { loadId: x.load_id, reason: a.why });
   },
 });
@@ -215,9 +222,20 @@ command({
 });
 
 /* ---------------------------------- Legs ---------------------------------- */
+/** One of the company's own vehicles, when it can carry this load. */
+async function ownVehicle(c: Ctx, vehicleId: number, l: Row): Promise<Row> {
+  if (!(await c.setting<Row>("features", {})).fleet) throw new Problem("Own vehicles are switched off. An administrator can switch them on in Settings.", 409);
+  const v = await c.one("select * from vehicles where id=$1 for update", [vehicleId], "That vehicle no longer exists.");
+  if (v.status === "in workshop") throw new Problem(`${v.number} is in the workshop.`, 409);
+  if (v.capacity_t > 0 && l.weight_t > v.capacity_t) throw new Problem(`${v.number} carries ${v.capacity_t} t, but this load weighs ${l.weight_t} t.`, 409);
+  return v;
+}
+const freeVehicle = async (c: Ctx, g: Row) => { if (g.vehicle_id) await c.q("update vehicles set status='free' where id=$1 and status='on trip'", [g.vehicle_id]); };
+/** A new carrier must pass the same checks on the way as at the start. */
+async function carrierChecks(c: Ctx, partnerId: number) { const p = await partnerProblems(c.q, partnerId); await c.check("partner_papers", p.stop.length > 0, p.stop.join(" ")); await c.check("partner_checks", p.checks.length > 0, p.checks.join(" ")); }
 command({
   name: "leg.save", title: "Plan a leg", permission: "plan.edit",
-  schema: z.object({ id: optId, load_id: id, mode: z.enum(MODES), partner_id: optId, from_id: id, to_id: id, planned_start: when, planned_end: when, agreed_cost: optNum, vehicle_no: text(40).default(""), driver_name: text(80).default(""), driver_phone: text(40).default(""), update_every_hours: z.coerce.number().min(1).max(168).default(12) }),
+  schema: z.object({ id: optId, load_id: id, mode: z.enum(MODES), partner_id: optId, vehicle_id: optId, from_id: id, to_id: id, planned_start: when, planned_end: when, agreed_cost: optNum, vehicle_no: text(40).default(""), driver_name: text(80).default(""), driver_phone: text(40).default(""), update_every_hours: z.coerce.number().min(1).max(168).default(12) }),
   async run(c, a) {
     const l = await c.load(a.load_id, true);
     if (!["booked", "planned", "moving"].includes(l.stage)) throw new Problem("Book the load before planning how it moves.", 409);
@@ -225,6 +243,11 @@ command({
     if (a.from_id === a.to_id) throw new Problem("A leg needs two different places.");
     if (a.planned_start && a.planned_end && a.planned_end <= a.planned_start) throw new Problem("The leg ends before it starts.");
     if (a.partner_id) { const p = await c.one("select * from partners where id=$1", [a.partner_id]); if (p.status !== "active") throw new Problem(`${p.name} is ${p.status}.`, 409); if (!(p.kinds as string[]).includes(a.mode)) throw new Problem(`${p.name} does not carry cargo by ${a.mode}.`); }
+    let own: Row | null = null;
+    if (a.vehicle_id) {
+      if (a.partner_id) throw new Problem("Choose a partner or one of your own vehicles, not both."); if (a.mode !== "road") throw new Problem("Your own vehicles travel by road.");
+      own = await ownVehicle(c, a.vehicle_id, l); a.vehicle_no = own.number; a.driver_name ||= own.driver_name;
+    }
     let g: Row | undefined;
     if (a.id) {
       g = await c.one("select * from legs where id=$1 and load_id=$2 for update", [a.id, l.id]);
@@ -235,14 +258,15 @@ command({
     // Someone who can't see costs may still plan; the agreed cost is then left as it was.
     const cost = a.agreed_cost ?? g?.agreed_cost ?? (await expectedCost(c.q, l, a.mode, a.from_id, a.to_id, a.partner_id));
     if (g) {
+      if (g.status !== "planned" && (g.vehicle_id ?? null) !== (a.vehicle_id ?? null)) throw new Problem("The cargo is already moving. Use \"Hand over to another carrier\" instead.", 409);
       const changedPartner = g.partner_id !== a.partner_id && g.status !== "planned";
       if (changedPartner && !c.reason.trim()) throw new Problem("Changing the partner while cargo is moving needs a reason.", 428, { needsReason: true, canOverride: true, breaches: [{ name: "Partner changed on the way", detail: "Say why the partner is changing." }] });
-      if (changedPartner && a.partner_id) { const pr = await partnerProblems(c.q, a.partner_id); await c.check("partner_papers", pr.stop.length > 0, pr.stop.join(" ")); await c.check("partner_checks", pr.checks.length > 0, pr.checks.join(" ")); await c.enforce(l.id); }
-      await c.q("update legs set mode=$2, partner_id=$3, from_id=$4, to_id=$5, planned_start=$6, planned_end=$7, eta=case when status='planned' or $7::timestamptz is distinct from planned_end then $7 else eta end, agreed_cost=$8, vehicle_no=$9, driver_name=$10, driver_phone=$11, update_every_hours=$12 where id=$1", [g.id, a.mode, a.partner_id, a.from_id, a.to_id, a.planned_start, a.planned_end, cost, a.vehicle_no, a.driver_name, a.driver_phone, a.update_every_hours]);
+      if (changedPartner && a.partner_id) { await carrierChecks(c, a.partner_id); await c.enforce(l.id); }
+      await c.q("update legs set mode=$2, partner_id=$3, from_id=$4, to_id=$5, planned_start=$6, planned_end=$7, eta=case when status='planned' or $7::timestamptz is distinct from planned_end then $7 else eta end, agreed_cost=$8, vehicle_no=$9, driver_name=$10, driver_phone=$11, update_every_hours=$12, vehicle_id=$13 where id=$1", [g.id, a.mode, a.partner_id, a.from_id, a.to_id, a.planned_start, a.planned_end, cost, a.vehicle_no, a.driver_name, a.driver_phone, a.update_every_hours, a.vehicle_id]);
       await c.log("leg.updated", "leg", g.id, `${l.ref}: leg ${g.seq} updated${changedPartner ? ", new partner" : ""}`, { loadId: l.id, reason: c.reason }); return { id: g.id };
     }
     const s = await seqFor(c, l.id, a.to_id);
-    const [r] = await c.q("insert into legs(load_id, seq, mode, partner_id, from_id, to_id, planned_start, planned_end, eta, agreed_cost, vehicle_no, driver_name, driver_phone, update_every_hours, quantity) values ($1,$2,$3,$4,$5,$6,$7,$8,$8,$9,$10,$11,$12,$13,$14) returning id", [l.id, s, a.mode, a.partner_id, a.from_id, a.to_id, a.planned_start, a.planned_end, cost, a.vehicle_no, a.driver_name, a.driver_phone, a.update_every_hours, l.weight_t]);
+    const [r] = await c.q("insert into legs(load_id, seq, mode, partner_id, from_id, to_id, planned_start, planned_end, eta, agreed_cost, vehicle_no, driver_name, driver_phone, update_every_hours, quantity, vehicle_id) values ($1,$2,$3,$4,$5,$6,$7,$8,$8,$9,$10,$11,$12,$13,$14,$15) returning id", [l.id, s, a.mode, a.partner_id, a.from_id, a.to_id, a.planned_start, a.planned_end, cost, a.vehicle_no, a.driver_name, a.driver_phone, a.update_every_hours, l.weight_t, a.vehicle_id]);
     await c.q("update loads set stage='planned', updated_at=now() where id=$1 and stage='booked'", [l.id]);
     await c.log("leg.planned", "leg", r.id, `${l.ref}: leg ${s} planned by ${a.mode}`, { loadId: l.id }); if (l.stage !== "moving") await placeSpace(c, l.id); return r;
   },
@@ -268,13 +292,16 @@ command({
       { name: "The route is complete", test: () => (legs[0].from_id !== l.origin_id || legs.at(-1).to_id !== l.dest_id || legs.some((x: Row, i: number) => i > 0 && legs[i - 1].to_id !== x.from_id)) && "The legs of the quote do not join up from start to destination." },
       { name: "Every leg takes a real amount of time", test: () => legs.some((x: Row) => !(x.days > 0)) && "A leg of the quote has no travel time." }] });
     if (bad.length) throw new Problem(`The QA agent held this plan back. ${bad[0]} Add the legs yourself.`, 409, { held: true });
-    let t = Math.max(Date.now() + 864e5, l.ready_on ? +new Date(l.ready_on + "T03:30:00Z") : 0), s = (await c.q("select coalesce(max(seq),0) s from legs where load_id=$1", [l.id]))[0].s;
+    let t = Math.max(Date.now() + 864e5, l.ready_on ? +new Date(l.ready_on + "T03:30:00Z") : 0), s = 0;
     // Space already booked on a ship, train or truck takes the place of the quote's leg of the same kind.
     const held = await c.q("select * from legs where load_id=$1 and status='planned' and voyage_id is not null order by seq", [l.id]);
+    // They keep their place out of the way until the quote's legs are numbered from 1.
+    await renumber(c, l.id); await c.q("update legs set seq=seq+500 where load_id=$1 and status='planned'", [l.id]);
     for (const g of legs) {
       const have = held.findIndex((x) => x.mode === g.mode); if (have >= 0) { const [x] = held.splice(have, 1); await c.q("update legs set seq=$2 where id=$1", [x.id, ++s]); t = +new Date(x.planned_end) + 36e5 * 12; continue; }
       const end = t + g.days * 864e5; await c.q("insert into legs(load_id, seq, mode, partner_id, from_id, to_id, planned_start, planned_end, eta, agreed_cost, quantity, update_every_hours) values ($1,$2,$3,$4,$5,$6,$7,$8,$8,$9,$10,$11)", [l.id, ++s, g.mode, g.partner_id, g.from_id, g.to_id, new Date(t), new Date(end), await expectedCost(c.q, l, g.mode, g.from_id, g.to_id, g.partner_id), l.weight_t, g.mode === "sea" ? 24 : 12]); t = end + 36e5 * 12;
     }
+    await renumber(c, l.id);
     await c.q("update loads set stage='planned', updated_at=now() where id=$1", [l.id]);
     await c.log("load.planned", "load", l.id, `${l.ref}: planned ${legs.length} leg${legs.length > 1 ? "s" : ""} from the quote`, { loadId: l.id });
     if (l.deliver_by && new Date(t).toISOString().slice(0, 10) > l.deliver_by) c.warnings.push(`This plan arrives after the ${l.deliver_by} deadline.`);
@@ -286,7 +313,7 @@ command({
   async run(c, a) {
     const { load_id } = await c.one("select load_id from legs where id=$1", [a.id]); const l = await c.load(load_id, true); const g = await c.one("select * from legs where id=$1 for update", [a.id]);
     if (g.status !== "planned") throw new Problem("Only a leg that has not started can be removed.", 409);
-    await c.q("update allocations set status='released' where leg_id=$1 and status<>'released'", [a.id]); await c.q("update legs set status='cancelled' where id=$1", [a.id]); await deliverIfDone(c, l.id);
+    await c.q("update allocations set status='released' where leg_id=$1 and status<>'released'", [a.id]); await c.q("update legs set status='cancelled' where id=$1", [a.id]); await renumber(c, l.id); await deliverIfDone(c, l.id);
     await c.log("leg.removed", "leg", a.id, `${l.ref}: leg ${g.seq} removed`, { loadId: l.id });
   },
 });
@@ -297,10 +324,9 @@ export async function dispatchProblems(c: Ctx, g: Row, l: Row) {
   await c.check("legal_papers", legal.length > 0, `Not verified yet: ${legal.join(", ")}.`);
   await c.check("company_papers", own.length > 0, `Company papers not verified: ${own.join(", ")}.`);
   await c.check("cargo_checks", checks.length > 0, `Checks not done: ${checks.map((x) => x.name.toLowerCase()).join(", ")}.`);
-  if (!g.partner_id) throw new Problem("Choose a partner for this leg first.");
-  const p = await partnerProblems(c.q, g.partner_id);
-  await c.check("partner_papers", p.stop.length > 0, p.stop.join(" "));
-  await c.check("partner_checks", p.checks.length > 0, p.checks.join(" "));
+  if (g.vehicle_id) { const v = await ownVehicle(c, g.vehicle_id, l); if (v.status !== "free") throw new Problem(`${v.number} is still on another trip.`, 409); }
+  else if (!g.partner_id) throw new Problem("Choose a partner for this leg first.");
+  else await carrierChecks(c, g.partner_id);
   const root = l.parent_id ?? l.id, [b] = await c.q("select * from bookings where load_id=$1 and status='active'", [root]);
   if (b?.payment_basis === "advance") { const [i] = await c.q("select coalesce(sum(paid),0) p from invoices where load_id=$1 and kind='advance' and status<>'cancelled'", [root]); await c.check("advance_paid", i.p < b.advance_required, `The advance of ${inr(b.advance_required)} has not been received. ${inr(i.p)} has.`); }
   if (g.voyage_id) { const v = await c.one("select stops from voyages where id=$1", [g.voyage_id]), s = (v.stops as Stop[]).find((x) => x.location_id === g.from_id); await c.check("port_cutoff", !!s && +new Date(s.cutoff ?? s.etd) < Date.now(), "The cut-off for this sailing has passed."); }
@@ -316,6 +342,7 @@ command({
     if (g.voyage_id) { const [x] = await c.q("select status from allocations where leg_id=$1 and status<>'released'", [a.id]); if (x?.status === "proposed") throw new Problem("The shared space has not been approved yet.", 409); }
     await dispatchProblems(c, g, l); await c.enforce(l.id);
     await c.q("update legs set status='moving', actual_start=now(), last_update_at=now(), eta=greatest(eta, now()+(coalesce(planned_end,now()+interval '1 day')-coalesce(planned_start,now()))), vehicle_no=coalesce(nullif($2,''),vehicle_no), driver_name=coalesce(nullif($3,''),driver_name), driver_phone=coalesce(nullif($4,''),driver_phone) where id=$1", [a.id, a.vehicle_no, a.driver_name, a.driver_phone]);
+    if (g.vehicle_id) await c.q("update vehicles set status='on trip' where id=$1", [g.vehicle_id]);
     const [o] = await c.q("select name, lat, lon from locations where id=$1", [g.from_id]);
     await c.q("update legs set lat=$2, lon=$3 where id=$1", [a.id, o.lat, o.lon]);
     await c.q("insert into tracking_events(load_id, leg_id, type, place, lat, lon, source, note, created_by) values ($1,$2,'departed',$3,$4,$5,'person','Released to move',$6)", [l.id, a.id, o.name, o.lat, o.lon, c.user.id]);
@@ -326,11 +353,11 @@ command({
 /** When no leg is left to run and the last one ended at the destination, the load has arrived. */
 export async function deliverIfDone(c: Ctx, loadId: number) {
   const l = await c.load(loadId); if (l.stage !== "moving") return;
-  const [{ open, last }] = await c.q("select (select count(*) from legs where load_id=$1 and status not in ('done','cancelled')) open, (select to_id from legs where load_id=$1 and status='done' order by seq desc limit 1) last", [loadId]);
+  const [{ open, last }] = await c.q("select (select count(*) from legs where load_id=$1 and status not in ('done','cancelled')) open, (select to_id from legs where load_id=$1 and status='done' and outcome<>'returned' order by seq desc limit 1) last", [loadId]);
   if (open || !last || last !== l.dest_id) return;
   const left = await c.q("select name from load_checks where load_id=$1 and phase='delivery' and not done", [loadId]);
   await c.check("cargo_checks", left.length > 0, `Checks at delivery not done: ${left.map((x) => x.name.toLowerCase()).join(", ")}.`); await c.enforce(loadId);
-  await c.q("update loads set stage='delivered', delivered_at=now(), updated_at=now() where id=$1", [loadId]); await bumpParent(c, l);
+  await c.q("update loads set stage='delivered', delivered_at=now(), delivery_result=case when delivery_result='' then 'complete' else delivery_result end, delivered_qty=coalesce(qty_confirmed,qty_max), updated_at=now() where id=$1", [loadId]); await bumpParent(c, l);
   await c.log("load.delivered", "load", loadId, `${l.ref}: delivered, no legs left to run`, { loadId }); c.warnings.push("Delivered. Add the signed proof of delivery so accounts can invoice.");
 }
 export async function bumpParent(c: { q: Q }, l: Row) {
@@ -350,19 +377,22 @@ export async function recordEvent(c: { q: Q; user: User }, a: { leg_id: number; 
   const eta = a.eta ? new Date(a.eta) : null, status = ["customs_hold", "breakdown"].includes(a.type) ? "held" : ["customs_cleared", "position", "departed", "arrived"].includes(a.type) ? "moving" : g.status;
   await c.q("update legs set last_update_at=greatest(coalesce(last_update_at,$2),$2), lat=coalesce($3,lat), lon=coalesce($4,lon), position_source=case when $3::numeric is null then position_source else $5 end, eta=coalesce($6,eta), status=$7 where id=$1", [g.id, at, lat, lon, a.source, eta && !isNaN(+eta) ? eta : null, status]);
   await closeAlert(c, `silent:${g.id}`, "The partner sent an update");
-  if (BAD.includes(a.type)) await raise(c.q, { dedupe: `${a.type}:${g.id}`, area: a.type === "damage" ? "cargo" : a.type === "delay" || a.type === "breakdown" ? "movement" : "port", severity: a.type === "damage" ? "critical" : a.type === "delay" ? "warning" : "serious", title: `${g.ref}: ${LABEL[a.type].toLowerCase()}${p || a.place ? ` at ${p?.name ?? a.place}` : ""}`, detail: a.note ?? "", suggestion: a.type === "damage" ? "Ask for photos, hold the delivery papers and open a claim." : a.type === "breakdown" ? "Ask the partner for a replacement vehicle, or change the partner." : a.type === "delay" ? "Check whether the next leg still connects, then tell the vendor." : "Find out what is missing and how long the wait costs.", load_id: g.load_id, leg_id: g.id, partner_id: g.partner_id, branch_id: g.branch_id });
+  if (BAD.includes(a.type)) await raise(c.q, { again: true, dedupe: `${a.type}:${g.id}`, area: a.type === "damage" ? "cargo" : a.type === "delay" || a.type === "breakdown" ? "movement" : "port", severity: a.type === "damage" ? "critical" : a.type === "delay" ? "warning" : "serious", title: `${g.ref}: ${LABEL[a.type].toLowerCase()}${p || a.place ? ` at ${p?.name ?? a.place}` : ""}`, detail: a.note ?? "", suggestion: a.type === "damage" ? "Ask for photos, hold the delivery papers and open a claim." : a.type === "breakdown" ? "Ask the partner for a replacement vehicle, or change the partner." : a.type === "delay" ? "Check whether the next leg still connects, then tell the vendor." : "Find out what is missing and how long the wait costs.", load_id: g.load_id, leg_id: g.id, partner_id: g.partner_id, branch_id: g.branch_id });
   if (a.type === "customs_cleared") await closeAlert(c, `customs_hold:${g.id}`, "Customs cleared");
   if (a.temperature != null && g.cargo_type_id) {
     const [t] = await c.q("select temp_min, temp_max from cargo_types where id=$1", [g.cargo_type_id]);
-    if (t?.temp_min != null && (a.temperature < t.temp_min || a.temperature > t.temp_max)) await raise(c.q, { dedupe: `temp:${g.id}`, area: "cargo", severity: "critical", title: `${g.ref}: ${a.temperature}°C is outside ${t.temp_min} to ${t.temp_max}°C`, detail: a.note ?? "", suggestion: "Call the driver now and check the cooling unit.", load_id: g.load_id, leg_id: g.id, partner_id: g.partner_id, branch_id: g.branch_id });
+    if (t?.temp_min != null && (a.temperature < t.temp_min || a.temperature > t.temp_max)) await raise(c.q, { again: true, dedupe: `temp:${g.id}`, area: "cargo", severity: "critical", title: `${g.ref}: ${a.temperature}°C is outside ${t.temp_min} to ${t.temp_max}°C`, detail: a.note ?? "", suggestion: "Call the driver now and check the cooling unit.", load_id: g.load_id, leg_id: g.id, partner_id: g.partner_id, branch_id: g.branch_id });
   }
   return g;
 }
+const GRAVE = ["info", "warning", "serious", "critical"];
 const ALERT_AGENT: Record<string, AgentKey> = { enquiry: "intake", movement: "tracking", cargo: "tracking", port: "tracking", partner: "partner", money: "finance", claim: "finance" };
-export async function raise(q: Q, a: { dedupe: string; area: string; severity: string; title: string; detail?: string; suggestion?: string; load_id?: number | null; leg_id?: number | null; partner_id?: number | null; message_id?: number | null; voyage_id?: number | null; branch_id?: number | null; raised_by?: string }): Promise<number | null> {
+export async function raise(q: Q, a: { dedupe: string; area: string; severity: string; title: string; detail?: string; suggestion?: string; load_id?: number | null; leg_id?: number | null; partner_id?: number | null; message_id?: number | null; voyage_id?: number | null; branch_id?: number | null; raised_by?: string; again?: boolean }): Promise<number | null> {
   const by = a.raised_by ?? ALERT_AGENT[a.area] ?? "tracking", agent = by in TEAM ? (by as AgentKey) : null;
   const [r] = await q("insert into alerts(dedupe, area, severity, title, detail, suggestion, load_id, leg_id, partner_id, message_id, voyage_id, branch_id, raised_by) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) on conflict (dedupe) where status<>'resolved' do nothing returning id", [a.dedupe, a.area, a.severity, a.title, a.detail ?? "", a.suggestion ?? "", a.load_id ?? null, a.leg_id ?? null, a.partner_id ?? null, a.message_id ?? null, a.voyage_id ?? null, a.branch_id ?? null, agent ? TEAM[agent].name : by]);
-  if (r && agent) {
+  // The same trouble reported again keeps one alert, with the newest facts on it. It only ever becomes more serious, never less.
+  const [old] = !r && a.again ? await q("select * from alerts where dedupe=$1 and status<>'resolved' for update", [a.dedupe]) : [];
+  if ((r || old) && agent) {
     // The QA agent checks the warning against the record it is about. A warning that fails is withdrawn before anyone sees it.
     const [l] = a.load_id ? await q("select ref, stage from loads where id=$1", [a.load_id]) : [], named = /\bLD-\d+(?:-\d+)?/.exec(a.title)?.[0];
     const bad = await ruleWork(q, { agent, task: ["money", "claim"].includes(a.area) ? "Warned about money" : `Warned: ${a.title}`, load_id: a.load_id, message_id: a.message_id, checks: [
@@ -370,6 +400,11 @@ export async function raise(q: Q, a: { dedupe: string; area: string; severity: s
       { name: "The load is still open", test: () => !!l && ["closed", "lost", "cancelled"].includes(l.stage) && a.area !== "money" && a.area !== "claim" && `${l.ref} is already ${l.stage}.` },
       { name: "It is complete", test: () => (!a.title.trim() || /undefined|NaN|null/.test(`${a.title} ${a.detail ?? ""}`)) && "A detail is missing from the warning." },
       { name: "It says what to do", test: () => !a.suggestion?.trim() && "The warning gives no next step." }] });
+    if (old) {
+      // When the QA agent holds the new wording back, the alert keeps its earlier words.
+      if (!bad.length) await q("update alerts set title=$2, detail=case when $3<>'' then $3 else detail end, suggestion=$4, severity=$5, last_seen_at=now(), times_seen=times_seen+1, run_id=$6 where id=$1", [old.id, a.title, a.detail ?? "", a.suggestion ?? "", GRAVE.indexOf(a.severity) > GRAVE.indexOf(old.severity) ? a.severity : old.severity, bad.run]);
+      return old.id;
+    }
     if (bad.length) { await q("delete from alerts where id=$1", [r.id]); return null; }
     await q("update alerts set run_id=$2 where id=$1", [r.id, bad.run]);
   }
@@ -397,21 +432,73 @@ command({
   },
 });
 command({
-  name: "leg.finish", title: "Finish a leg", permission: ["track.update", "dispatch.release"], schema: z.object({ id, note: text(500).default(""), received_by: text(120).default("") }),
+  name: "leg.finish", title: "Finish a leg", permission: ["track.update", "dispatch.release"],
+  schema: z.object({ id, note: text(500).default(""), received_by: text(120).default(""), outcome: z.enum(["complete", "short", "damaged", "returned"]).default("complete"), delivered_qty: optNum }),
   async run(c, a) {
     const { load_id } = await c.one("select load_id from legs where id=$1", [a.id]); const l = await c.load(load_id, true); const g = await c.one("select * from legs where id=$1 for update", [a.id]);
     if (!["moving", "held", "released"].includes(g.status)) throw new Problem(g.status === "planned" ? "This leg has not been released yet." : "This leg is already finished.", 409);
-    const [d] = await c.q("select * from locations where id=$1", [g.to_id]), [next] = await c.q("select seq from legs where load_id=$1 and id<>$2 and status not in ('done','cancelled') order by seq limit 1", [l.id, a.id]), final = !next;
+    if (a.outcome !== "complete" && a.note.length < 3) throw new Problem("Say what happened.");
+    const total = l.qty_confirmed ?? l.qty_max, back = a.outcome === "returned";
+    if (a.outcome === "short") {
+      if (a.delivered_qty == null) throw new Problem("Enter how much arrived."); if (a.delivered_qty < 0) throw new Problem("The quantity can't be below zero.");
+      if (total != null && a.delivered_qty >= total) throw new Problem(`The whole load is ${qty(total, l.unit)}. A short delivery is less than that.`);
+      if (l.delivered_qty != null && a.delivered_qty < l.delivered_qty) throw new Problem(`${qty(l.delivered_qty, l.unit)} was already delivered before. Enter everything that arrived, that part included.`);
+    }
+    const [d] = await c.q("select * from locations where id=$1", [back ? g.from_id : g.to_id]), [next] = await c.q("select seq from legs where load_id=$1 and id<>$2 and status not in ('done','cancelled') order by seq limit 1", [l.id, a.id]), final = !next;
     // A load that never had a destination ends where its last leg ends.
-    if (final && l.dest_id == null) { l.dest_id = d.id; await c.q("update loads set dest_id=$2 where id=$1", [l.id, d.id]); }
-    if (final && d.id !== l.dest_id) c.warnings.push(`This was the last planned leg, but it ends in ${d.name}, not at the load's destination.`);
-    const delivered = final && d.id === l.dest_id;
+    if (!back && final && l.dest_id == null) { l.dest_id = d.id; await c.q("update loads set dest_id=$2 where id=$1", [l.id, d.id]); }
+    if (!back && final && d.id !== l.dest_id) c.warnings.push(`This was the last planned leg, but it ends in ${d.name}, not at the load's destination.`);
+    const delivered = !back && final && d.id === l.dest_id, amount = a.outcome === "short" ? `${qty(a.delivered_qty!, l.unit)}${total != null ? ` of ${qty(total, l.unit)}` : ""} arrived` : a.outcome === "damaged" ? "Arrived damaged" : "";
     if (delivered) { const open = await c.q("select name from load_checks where load_id=$1 and phase='delivery' and not done", [l.id]); await c.check("cargo_checks", open.length > 0, `Checks at delivery not done: ${open.map((x) => x.name.toLowerCase()).join(", ")}.`); await c.enforce(l.id); }
-    await c.q("update legs set status='done', actual_end=now(), last_update_at=now(), lat=$2, lon=$3 where id=$1", [a.id, d.lat, d.lon]);
-    await c.q("insert into tracking_events(load_id, leg_id, type, place, lat, lon, source, note, created_by) values ($1,$2,$3,$4,$5,$6,'person',$7,$8)", [l.id, a.id, delivered ? "delivered" : "arrived", d.name, d.lat, d.lon, [a.received_by && `Received by ${a.received_by}`, a.note].filter(Boolean).join(". "), c.user.id]);
+    await c.q("update legs set status='done', outcome=$4, actual_end=now(), last_update_at=now(), lat=$2, lon=$3 where id=$1", [a.id, d.lat, d.lon, a.outcome === "complete" ? "" : a.outcome]); await freeVehicle(c, g);
+    await c.q("insert into tracking_events(load_id, leg_id, type, place, lat, lon, source, note, created_by) values ($1,$2,$3,$4,$5,$6,'person',$7,$8)", [l.id, a.id, back ? "note" : delivered ? "delivered" : "arrived", d.name, d.lat, d.lon, [back && "The cargo came back", amount, a.received_by && `Received by ${a.received_by}`, a.note].filter(Boolean).join(". "), c.user.id]);
     await c.q("update alerts set status='resolved', resolution='The leg finished', resolved_at=now() where leg_id=$1 and status<>'resolved' and area in ('movement','port')", [a.id]);
-    if (delivered) { await c.q("update loads set stage='delivered', delivered_at=now(), updated_at=now() where id=$1", [l.id]); await bumpParent(c, l); c.warnings.push("Delivered. Add the signed proof of delivery so accounts can invoice."); }
-    await c.log(delivered ? "load.delivered" : "leg.finished", "leg", a.id, `${l.ref}: ${delivered ? "delivered in" : `leg ${g.seq} finished at`} ${d.name}`, { loadId: l.id }); return { delivered };
+    if (a.outcome === "short" || a.outcome === "damaged") await raise(c.q, { dedupe: `arrival:${a.id}`, area: "cargo", severity: a.outcome === "damaged" ? "critical" : "serious", title: `${l.ref}: ${a.outcome === "damaged" ? "cargo arrived damaged" : `only ${amount}`}, ${d.name}`, detail: a.note, suggestion: "Keep the delivery papers and photos, open a claim, and agree with the vendor what will be invoiced.", load_id: l.id, leg_id: a.id, partner_id: g.partner_id, branch_id: l.branch_id });
+    if (delivered) { await c.q("update loads set stage='delivered', delivered_at=now(), delivery_result=$2, delivered_qty=$3, updated_at=now() where id=$1", [l.id, a.outcome, a.outcome === "short" ? a.delivered_qty : total]); await bumpParent(c, l); c.warnings.push("Delivered. Add the signed proof of delivery so accounts can invoice."); }
+    if (back) {
+      // The cargo is where this leg started. It waits for a new plan, or for the load to be cancelled.
+      await c.q("update loads set stage='planned', updated_at=now() where id=$1 and stage='moving' and not exists (select 1 from legs where load_id=$1 and (status in ('released','moving','held') or (status='done' and outcome<>'returned')))", [l.id]);
+      if (l.parent_id) await c.q("update loads p set stage='planned', updated_at=now() where id=$1 and stage='moving' and not exists (select 1 from loads k where k.parent_id=p.id and k.stage not in ('booked','planned','cancelled'))", [l.parent_id]);
+      c.warnings.push(`The cargo is back in ${d.name}. Add a new leg to send it again, or end the load.`);
+    }
+    await c.log(delivered ? "load.delivered" : back ? "leg.returned" : "leg.finished", "leg", a.id, `${l.ref}: ${delivered ? "delivered in" : back ? `leg ${g.seq} came back to` : `leg ${g.seq} finished at`} ${d.name}${amount ? `. ${amount}` : ""}`, { loadId: l.id, reason: a.outcome === "complete" ? "" : a.note }); return { delivered, ...(back ? { returned: true } : {}) };
+  },
+});
+command({
+  name: "leg.part", title: "Record a part delivery", permission: ["track.update", "dispatch.release"], schema: z.object({ id, quantity: z.coerce.number().positive("Enter how much arrived.").max(1e9), received_by: text(120).default(""), note: text(500).default("") }),
+  async run(c, a) {
+    const { load_id } = await c.one("select load_id from legs where id=$1", [a.id]); const l = await c.load(load_id, true), g = await c.one("select g.*, d.name \"to\", d.lat tlat, d.lon tlon from legs g join locations d on d.id=g.to_id where g.id=$1 for update of g", [a.id]);
+    if (!["moving", "held", "released"].includes(g.status)) throw new Problem("This leg is not moving.", 409);
+    if (g.to_id !== l.dest_id) throw new Problem("Only the leg that ends at the destination can deliver a part.", 409);
+    const total = l.qty_confirmed ?? l.qty_max, so = r2((l.delivered_qty ?? 0) + a.quantity);
+    if (total != null && so >= total) throw new Problem(`That would be everything (${qty(total, l.unit)}). Finish the leg instead.`, 409);
+    await c.q("update loads set delivered_qty=$2, updated_at=now() where id=$1", [l.id, so]); await c.q("update legs set last_update_at=now() where id=$1", [g.id]);
+    const say = `${qty(a.quantity, l.unit)} delivered${total != null ? `, ${qty(so, l.unit)} of ${qty(total, l.unit)} so far` : ""}`;
+    await c.q("insert into tracking_events(load_id, leg_id, type, place, lat, lon, source, note, created_by) values ($1,$2,'note',$3,$4,$5,'person',$6,$7)", [l.id, g.id, g.to, g.tlat, g.tlon, [say, a.received_by && `Received by ${a.received_by}`, a.note].filter(Boolean).join(". "), c.user.id]);
+    await c.log("load.part_delivered", "leg", g.id, `${l.ref}: ${say}, ${g.to}`, { loadId: l.id }); return { so_far: so, left: total == null ? null : r2(total - so) };
+  },
+});
+command({
+  name: "leg.handover", title: "Hand over to another carrier", permission: "plan.edit",
+  schema: z.object({ id, partner_id: optId, vehicle_id: optId, at_id: id, old_cost: optNum, new_cost: optNum, vehicle_no: text(40).default(""), driver_name: text(80).default(""), driver_phone: text(40).default(""), eta: when, why: text(300).min(3, "Say why the carrier changes.") }),
+  async run(c, a) {
+    const { load_id } = await c.one("select load_id from legs where id=$1", [a.id]); const l = await c.load(load_id, true), g = await c.one("select g.*, p.name partner from legs g left join partners p on p.id=g.partner_id where g.id=$1 for update of g", [a.id]);
+    if (!["moving", "held", "released"].includes(g.status)) throw new Problem("Only a leg that is moving can be handed over. Change the partner on the leg instead.", 409);
+    if (g.voyage_id) throw new Problem("This leg is on a sailing. Finish it where the cargo comes off, then add a new leg.", 409);
+    if (!a.partner_id === !a.vehicle_id) throw new Problem("Choose who carries it from here."); if (a.partner_id && a.partner_id === g.partner_id) throw new Problem(`${g.partner} already carries it. Choose someone else.`);
+    if (a.at_id === g.to_id) throw new Problem("The cargo is already at the end of this leg. Finish the leg instead.");
+    const at = await c.one("select * from locations where id=$1", [a.at_id]); let who: string, own: Row | null = null;
+    if (a.partner_id) { const p = await c.one("select * from partners where id=$1", [a.partner_id]); if (!(p.kinds as string[]).includes(g.mode)) throw new Problem(`${p.name} does not carry cargo by ${g.mode}.`); who = p.name; await carrierChecks(c, p.id); await c.enforce(l.id); }
+    else { if (g.mode !== "road") throw new Problem("Your own vehicles travel by road."); own = await ownVehicle(c, a.vehicle_id!, l); if (own.status !== "free") throw new Problem(`${own.number} is still on another trip.`, 409); who = own.number; }
+    // Someone who can't see costs may still hand over. The whole agreed cost then stays with the first carrier until the rest is known.
+    const old = r2(a.old_cost ?? g.agreed_cost), cost = r2(a.new_cost ?? 0); await freeVehicle(c, g); if (own) await c.q("update vehicles set status='on trip' where id=$1", [own.id]);
+    await renumber(c, l.id); const [{ seq }] = await c.q("select seq from legs where id=$1", [g.id]); await renumber(c, l.id, seq + 1);
+    await c.q("update legs set status='done', outcome='handed_over', to_id=$2, actual_end=now(), last_update_at=now(), agreed_cost=$3, lat=$4, lon=$5 where id=$1", [g.id, at.id, old, at.lat, at.lon]);
+    const [n] = await c.q("insert into legs(load_id, seq, mode, partner_id, vehicle_id, from_id, to_id, planned_start, planned_end, eta, actual_start, last_update_at, status, agreed_cost, vehicle_no, driver_name, driver_phone, update_every_hours, quantity, lat, lon) values ($1,$2,$3,$4,$5,$6,$7,now(),$8,$8,now(),now(),'moving',$9,$10,$11,$12,$13,$14,$15,$16) returning id", [l.id, seq + 1, g.mode, a.partner_id, own?.id ?? null, at.id, g.to_id, a.eta ?? g.eta, cost, own?.number ?? a.vehicle_no, a.driver_name || own?.driver_name || "", a.driver_phone, g.update_every_hours, g.quantity, at.lat, at.lon]);
+    await c.q("insert into tracking_events(load_id, leg_id, type, place, lat, lon, source, note, created_by) values ($1,$2,'departed',$3,$4,$5,'person',$6,$7)", [l.id, n.id, at.name, at.lat, at.lon, `Taken over by ${who}. ${a.why}`, c.user.id]);
+    await c.q("update alerts set status='resolved', resolution=$2, resolved_at=now() where leg_id=$1 and status<>'resolved' and area in ('movement','port')", [g.id, `Handed over to ${who}`]);
+    if (a.old_cost == null || a.new_cost == null) c.warnings.push("Agree with both carriers what each is paid, and enter it on the legs.");
+    await c.log("leg.handed_over", "leg", n.id, `${l.ref}: ${g.partner ?? (g.vehicle_no || "the first carrier")} handed over to ${who} at ${at.name}`, { loadId: l.id, reason: a.why }); return { id: n.id, seq: seq + 1 };
   },
 });
 command({

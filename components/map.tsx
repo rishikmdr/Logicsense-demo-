@@ -1,20 +1,22 @@
 "use client";
 /** World map that works offline. Drag to move, pinch or hold Ctrl and scroll to zoom, or use the buttons and arrow keys.
- *  Trucks, trains, ships and planes each have their own picture. Late is a diamond, stuck is a square, and the words are written beside it, so colour is never the only sign.
+ *  Trucks, trains, ships and planes each have their own picture. Late is a diamond, stuck is a square, trouble is filled in, and the words are written beside it, so colour is never the only sign.
  *  Land is painted on a canvas and only the countries in view are drawn; markers that would overlap are grouped, so hundreds stay quick. */
 import { geoMercator, geoPath } from "d3-geo";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as RPointer } from "react";
 import { Expand, Maximize2, Minus, Plus, X } from "lucide-react";
 import type { Tone } from "./ui";
 
-export interface Marker { id: string; at: [number, number]; mode: string; label: string; sub?: string; tone?: Tone; path?: [number, number][]; share?: number; /** Worked out from the timetable, not reported. Drawn with a broken edge. */ estimated?: boolean; faint?: boolean; /** circle: as planned, diamond: late, square: stuck */ shape?: "circle" | "diamond" | "square"; /** A few words written under the marker, such as "2 days late" */ flag?: string }
+export interface Marker { id: string; at: [number, number]; mode: string; label: string; sub?: string; tone?: Tone; path?: [number, number][]; share?: number; /** Worked out from the timetable, not reported. A reported place carries a small dot (estimated is exactly false). */ estimated?: boolean; faint?: boolean; /** circle: as planned, diamond: late, square: stuck */ shape?: "circle" | "diamond" | "square"; /** A few words written under the marker, such as "2 days late" */ flag?: string }
 export interface Place { name: string; at: [number, number]; tone?: Tone; /** Always show the name */ top?: boolean }
 const COLOR: Record<string, string> = { good: "var(--dot-good)", warn: "var(--dot-warn)", serious: "var(--dot-serious)", bad: "var(--dot-bad)", info: "var(--dot-info)", "": "var(--accent)" };
 const PICTURE: Record<string, string> = { sea: "M-7,1H7L4.6,6H-4.6ZM-3.5,-1V-6H2V-1", road: "M-7,-4H2V4H-7ZM3,-1.5H5.5L7.5,1V4H3Z", rail: "M-5,-7H5V4H-5ZM-3.2,-4.8V-1H3.2V-4.8ZM-6,6L-3,4M6,6L3,4", air: "M0,-8L2,-2L8,2V4L2,2V5L4,7V8L0,7L-4,8V7L-2,5V2L-8,4V2L-2,-2Z", pipeline: "M-7,-3H7V3H-7Z" };
 const EDGE = { circle: "M-11.5,0A11.5,11.5 0 1 1 11.5,0A11.5,11.5 0 1 1 -11.5,0Z", diamond: "M0,-15.5L15.5,0L0,15.5L-15.5,0Z", square: "M-11.5,-11.5H11.5V11.5H-11.5Z" };
+const HOT = ["bad", "serious", "warn"], ON: Record<string, string> = { bad: "#fff", serious: "#17211f", warn: "#17211f" };
 const WORST = ["bad", "serious", "warn", "info", "good", ""];
 function Pin({ mode, shape = "circle", tone = "", estimated }: { mode: string; shape?: Marker["shape"]; tone?: Tone; estimated?: boolean }) {
-  return <><path d={EDGE[shape]} fill="var(--panel)" stroke={COLOR[tone]} strokeWidth={2.6} strokeLinejoin="round" strokeDasharray={estimated ? "3.4 2.4" : undefined} /><path d={PICTURE[mode] ?? PICTURE.road} fill="var(--ink)" fillRule="evenodd" transform={shape === "diamond" ? "scale(.88)" : undefined} /></>;
+  const hot = HOT.includes(tone);
+  return <><path d={EDGE[shape]} fill={hot ? COLOR[tone] : "var(--panel)"} stroke={hot ? "var(--panel)" : COLOR[tone]} strokeWidth={hot ? 1.5 : 2.4} strokeLinejoin="round" /><path d={PICTURE[mode] ?? PICTURE.road} fill={hot ? ON[tone] : "var(--ink)"} fillRule="evenodd" transform={shape === "diamond" ? "scale(.88)" : undefined} />{estimated === false && <circle cx={10} cy={10} r={4} fill="var(--accent)" stroke="var(--panel)" strokeWidth={1.6} />}</>;
 }
 /** The same picture as on the map, for lists and legends. */
 export function MarkerIcon({ size = 30, ...p }: { mode: string; shape?: Marker["shape"]; tone?: Tone; estimated?: boolean; size?: number }) { return <svg width={size} height={size} viewBox="-17 -17 34 34" aria-hidden="true" style={{ flex: "none", display: "block" }}><Pin {...p} /></svg>; }
@@ -54,7 +56,7 @@ export function WorldMap({ markers, places = [], selected, onSelect, height = 48
     return () => { live = false; o.disconnect(); t.disconnect(); };
   }, []);
   const least = Math.max(0.2, size.w / SIDE), hold = useCallback((v: { x: number; y: number; k: number }) => { const k = Math.min(MAX, Math.max(least, v.k)), hw = size.w / 2 / k, hh = size.h / 2 / k, top = 40, end = 800; return { k, x: hw * 2 >= SIDE ? SIDE / 2 : Math.min(SIDE - hw, Math.max(hw, v.x)), y: hh * 2 >= end - top ? (end + top) / 2 : Math.min(end - hh, Math.max(top + hh, v.y)) }; }, [least, size.w, size.h]);
-  const frame = useCallback((pts: XY[], fill = 0.78, least = 12) => { if (!pts.length || !size.w) return; const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]), x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys); setOpen(null); setView(hold({ x: (x0 + x1) / 2, y: (y0 + y1) / 2, k: fill * Math.min(size.w / Math.max(least, x1 - x0), size.h / Math.max(least, y1 - y0)) })); }, [size.w, size.h, hold]);
+  const frame = useCallback((pts: XY[], fill = size.w < 520 ? 0.64 : 0.78, least = 12) => { if (!pts.length || !size.w) return; const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]), x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys); setOpen(null); const k = fill * Math.min(size.w / Math.max(least, x1 - x0), size.h / Math.max(least, y1 - y0)); /* on a phone the buttons cover the right edge */ setView(hold({ x: (x0 + x1) / 2 + (size.w < 520 ? 24 / k : 0), y: (y0 + y1) / 2, k })); }, [size.w, size.h, hold]);
   const all = useMemo(() => markers.map((m) => ({ ...m, xy: spot(m.at), line: m.path?.map(spot) })), [markers]), one = all.find((m) => m.id === selected);
   const everything = () => frame(all.length ? all.map((m) => m.xy) : INDIA);
   useEffect(() => { if (sized) { if (one) frame(one.line ?? [one.xy]); else everything(); } /* only when asked */ }, [fit, sized, markers.length > 0]);
@@ -72,6 +74,20 @@ export function WorldMap({ markers, places = [], selected, onSelect, height = 48
   useEffect(() => { if (!big && !open) return; const f = (e: KeyboardEvent) => { if (e.key === "Escape") { if (open) setOpen(null); else setBig(false); } }; addEventListener("keydown", f); return () => removeEventListener("keydown", f); }, [big, open]);
   useEffect(() => { if (!big) return; const o = document.body.style.overflow; document.body.style.overflow = "hidden"; return () => { document.body.style.overflow = o; }; }, [big]);
 
+  /* Which markers are drawn on their own, which are grouped, and which words fit. This depends on the zoom only, so dragging costs nothing. */
+  const { groups, words, names, taken } = useMemo(() => {
+    const k = view.k, near = (touch ? 38 : 29) / k, rank = (m: Marker) => WORST.indexOf(m.tone ?? "") + (m.faint ? 10 : 0), groups: Group[] = [];
+    for (const m of [...all].sort((a, b) => rank(a) - rank(b) || (a.id < b.id ? -1 : 1))) { if (m.id === selected) continue; const g = groups.find((g) => Math.abs(g.xy[0] - m.xy[0]) < near && Math.abs(g.xy[1] - m.xy[1]) < near); if (g) g.of.push(m); else groups.push({ key: m.id, xy: m.xy, of: [m] }); }
+    const taken: [number, number, number, number][] = [], free = (x: number, y: number, w: number, h: number, force = false) => { const r: [number, number, number, number] = [x, y, x + w, y + h]; if (!force && taken.some((t) => r[0] < t[2] && r[2] > t[0] && r[1] < t[3] && r[3] > t[1])) return false; taken.push(r); return true; };
+    const words = new Map<string, string>(), names: (Place & { xy: XY; side: number })[] = [], len = (t: string) => t.length * 6.5 + 8;
+    if (one) { free(one.xy[0] * k - 19, one.xy[1] * k - 19, 38, 38, true); const t = one.flag ? `${one.label}, ${one.flag}` : one.label; free(one.xy[0] * k - len(t) / 2, one.xy[1] * k + 19, len(t), 16, true); words.set(one.id, t); }
+    for (const g of groups) free(g.xy[0] * k - 14, g.xy[1] * k - 14, 28, 28, true);
+    const pin = places.map((p) => ({ ...p, xy: spot(p.at) })), put = (p: Place & { xy: XY }) => { const w = len(plain(p.name)), x = p.xy[0] * k, y = p.xy[1] * k, side = [[x - 5, y - 8, w + 12], [x - w - 7, y - 8, w + 12], [x - w / 2, y - 21, w], [x - w / 2, y + 5, w]].findIndex(([a, b, c]) => free(a, b, c, 16)); if (side >= 0) names.push({ ...p, side }); };
+    pin.filter((p) => p.top).forEach(put);
+    for (const g of groups) { const bad = g.of.filter((m) => m.flag && !m.faint), t = g.of.length === 1 ? g.of[0].flag : bad.length ? `${bad.length} in trouble` : ""; if (t && free(g.xy[0] * k - len(t) / 2, g.xy[1] * k + 16, len(t), 15)) words.set(g.key, t); }
+    if (k > 1.6) pin.filter((p) => !p.top).forEach(put);
+    return { groups, words, names, taken };
+  }, [all, one, selected, view.k, places, touch]);
   /* Land, borders and country names. */
   useLayoutEffect(() => {
     const c = canvas.current, g = c?.getContext("2d"); if (!c || !g || !size.w) return;
@@ -80,23 +96,10 @@ export function WorldMap({ markers, places = [], selected, onSelect, height = 48
     g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, W, H); g.setTransform(k * d, 0, 0, k * d, ox * d, oy * d); g.fillStyle = css.getPropertyValue("--land"); g.strokeStyle = css.getPropertyValue("--land-line"); g.lineWidth = 0.9 / k; g.lineJoin = "round";
     const seen = land.filter((f) => f.box[0] <= x1 && f.box[2] >= x0 && f.box[1] <= y1 && f.box[3] >= y0); for (const f of seen) g.fill(f.path); for (const f of seen) g.stroke(f.path);
     g.setTransform(d, 0, 0, d, 0, 0); g.font = `500 12px ${getComputedStyle(document.body).fontFamily}`; g.textAlign = "center"; g.fillStyle = css.getPropertyValue("--ink-3"); g.globalAlpha = 0.85;
-    for (const f of seen) if (f.name && f.wide * k > f.name.length * 6.6 + 14) g.fillText(f.name, f.mid[0] * k + ox, f.mid[1] * k + oy + 4); g.globalAlpha = 1;
-  }, [land, view, size, theme]);
+    const busy = (cx: number, cy: number, w: number) => taken.some((t) => (cx - w / 2) < t[2] + ox && (cx + w / 2) > t[0] + ox && cy - 9 < t[3] + oy && cy + 9 > t[1] + oy);
+    for (const f of seen) if (f.name && f.wide * k > f.name.length * 6.6 + 14 && !busy(f.mid[0] * k + ox, f.mid[1] * k + oy, f.name.length * 6.6)) g.fillText(f.name, f.mid[0] * k + ox, f.mid[1] * k + oy + 4); g.globalAlpha = 1;
+  }, [land, view, size, theme, taken]);
 
-  /* Which markers are drawn on their own, which are grouped, and which words fit. This depends on the zoom only, so dragging costs nothing. */
-  const { groups, words, names } = useMemo(() => {
-    const k = view.k, near = (touch ? 38 : 29) / k, rank = (m: Marker) => WORST.indexOf(m.tone ?? "") + (m.faint ? 10 : 0), groups: Group[] = [];
-    for (const m of [...all].sort((a, b) => rank(a) - rank(b) || (a.id < b.id ? -1 : 1))) { if (m.id === selected) continue; const g = groups.find((g) => Math.abs(g.xy[0] - m.xy[0]) < near && Math.abs(g.xy[1] - m.xy[1]) < near); if (g) g.of.push(m); else groups.push({ key: m.id, xy: m.xy, of: [m] }); }
-    const taken: [number, number, number, number][] = [], free = (x: number, y: number, w: number, h: number, force = false) => { const r: [number, number, number, number] = [x, y, x + w, y + h]; if (!force && taken.some((t) => r[0] < t[2] && r[2] > t[0] && r[1] < t[3] && r[3] > t[1])) return false; taken.push(r); return true; };
-    const words = new Map<string, string>(), names: (Place & { xy: XY })[] = [], len = (t: string) => t.length * 6.5 + 8;
-    if (one) { free(one.xy[0] * k - 19, one.xy[1] * k - 19, 38, 38, true); const t = one.flag ? `${one.label}, ${one.flag}` : one.label; free(one.xy[0] * k - len(t) / 2, one.xy[1] * k + 19, len(t), 16, true); words.set(one.id, t); }
-    for (const g of groups) free(g.xy[0] * k - 14, g.xy[1] * k - 14, 28, 28, true);
-    const pin = places.map((p) => ({ ...p, xy: spot(p.at) })), put = (p: Place & { xy: XY }) => { const t = plain(p.name); if (free(p.xy[0] * k - 5, p.xy[1] * k - 8, len(t) + 12, 16)) names.push(p); };
-    pin.filter((p) => p.top).forEach(put);
-    for (const g of groups) { const bad = g.of.filter((m) => m.flag && !m.faint), t = g.of.length === 1 ? g.of[0].flag : bad.length ? `${bad.length} late or stuck` : ""; if (t && free(g.xy[0] * k - len(t) / 2, g.xy[1] * k + 16, len(t), 15)) words.set(g.key, t); }
-    if (k > 1.6) pin.filter((p) => !p.top).forEach(put);
-    return { groups, words, names };
-  }, [all, one, selected, view.k, places, touch]);
   const tap = (g: Group) => {
     if (g.of.length === 1) return onSelect?.(g.of[0].id);
     const xs = g.of.map((m) => m.xy[0]), ys = g.of.map((m) => m.xy[1]), wide = Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)), k = 0.7 * Math.min(size.w, size.h) / Math.max(wide, 0.01);
@@ -105,11 +108,11 @@ export function WorldMap({ markers, places = [], selected, onSelect, height = 48
   const kids = groups.find((g) => g.key === open && g.of.length > 1), ox = size.w / 2 - view.x * view.k, oy = size.h / 2 - view.y * view.k, tip = hover ? all.find((m) => m.id === hover) : null, hit = touch ? 21 : 17;
   const ink = { fontSize: 12, fontWeight: 600, fill: "var(--ink)", paintOrder: "stroke", stroke: "var(--panel)", strokeWidth: 3.5, strokeLinejoin: "round" } as const;
   const drawn = useMemo(() => { const k = view.k; return <>
-    {names.map((p) => <g key={p.name} transform={`translate(${p.xy[0] * k},${p.xy[1] * k})`} aria-hidden="true"><circle r={3} fill="var(--panel)" stroke={p.tone ? COLOR[p.tone] : "var(--ink-3)"} strokeWidth={1.8} /><text x={7} y={4} style={{ ...ink, fontWeight: p.top ? 600 : 450, fill: p.top ? "var(--ink)" : "var(--ink-2)" }}>{plain(p.name)}</text></g>)}
+    {names.map((p) => <g key={p.name} transform={`translate(${p.xy[0] * k},${p.xy[1] * k})`} aria-hidden="true"><circle r={3} fill="var(--panel)" stroke={p.tone ? COLOR[p.tone] : "var(--ink-3)"} strokeWidth={1.8} /><text x={[7, -7, 0, 0][p.side]} y={[4, 4, -8, 17][p.side]} textAnchor={(["start", "end", "middle", "middle"] as const)[p.side]} style={{ ...ink, fontWeight: p.top ? 600 : 450, fill: p.top ? "var(--ink)" : "var(--ink-2)" }}>{plain(p.name)}</text></g>)}
     {[...groups].reverse().map((g) => { const m = g.of[0], many = g.of.length > 1, tone = WORST.find((t) => g.of.some((x) => (x.tone ?? "") === t)) ?? "", faint = g.of.every((x) => x.faint); const word = words.get(g.key);
-      return <g key={g.key} data-m="" transform={`translate(${g.xy[0] * k},${g.xy[1] * k})`} style={{ cursor: "pointer" }} opacity={faint ? 0.85 : 1} tabIndex={0} role="button" aria-label={many ? `${g.of.length} together here${g.of.some((x) => x.flag && !x.faint) ? ", some late or stuck" : ""}. Open to see them.` : `${m.label}. ${m.flag ? `${m.flag}. ` : ""}${m.sub ?? ""}`} onPointerEnter={(e) => { if (e.pointerType === "mouse" && !many) setHover(m.id); }} onPointerLeave={() => setHover(null)} onFocus={(e) => { if (!many && e.currentTarget.matches(":focus-visible")) setHover(m.id); }} onBlur={() => setHover(null)} onClick={() => tap(g)} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); tap(g); } }}>
-        <circle r={hit} fill="transparent" />{many ? <><circle r={14.5} fill="var(--panel)" stroke={COLOR[tone]} strokeWidth={3} /><circle r={18} fill="none" stroke={COLOR[tone]} strokeOpacity={0.4} strokeWidth={2} /><text y={4.5} textAnchor="middle" style={{ fontSize: 13, fontWeight: 650, fill: "var(--ink)" }}>{g.of.length}</text>{g.of.some((x) => x.flag && !x.faint) && <g transform="translate(13,-13)"><circle r={7.5} fill="var(--ink)" /><path d="M0,-4V1M0,3.4V3.6" stroke="var(--panel)" strokeWidth={2.2} strokeLinecap="round" /></g>}</> : <Pin mode={m.mode} shape={m.shape} tone={m.tone} estimated={m.estimated} />}
-        {word && <text y={many ? 30 : 27} textAnchor="middle" style={ink}>{word}</text>}</g>; })}
+      return <g key={g.key} data-m="" transform={`translate(${g.xy[0] * k},${g.xy[1] * k})`} style={{ cursor: "pointer" }} opacity={faint ? 0.85 : 1} tabIndex={0} role="button" aria-label={many ? `${g.of.length} together here${g.of.some((x) => x.flag && !x.faint) ? ", some in trouble" : ""}. Open to see them.` : `${m.label}. ${m.flag ? `${m.flag}. ` : ""}${m.sub ?? ""}`} onPointerEnter={(e) => { if (e.pointerType === "mouse" && !many) setHover(m.id); }} onPointerLeave={() => setHover(null)} onFocus={(e) => { if (!many && e.currentTarget.matches(":focus-visible")) setHover(m.id); }} onBlur={() => setHover(null)} onClick={() => tap(g)} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); tap(g); } }}>
+        <circle r={hit} fill="transparent" />{many ? <><circle r={18.5} fill={COLOR[tone]} fillOpacity={0.28} /><circle r={14.5} fill={HOT.includes(tone) ? COLOR[tone] : "var(--panel)"} stroke={HOT.includes(tone) ? "var(--panel)" : COLOR[tone]} strokeWidth={HOT.includes(tone) ? 1.5 : 2.6} /><text y={4.5} textAnchor="middle" style={{ fontSize: 13, fontWeight: 650, fill: ON[tone] ?? "var(--ink)" }}>{g.of.length}</text></> : <Pin mode={m.mode} shape={m.shape} tone={m.tone} estimated={m.estimated} />}
+        {word && <text y={many ? 31 : 28} textAnchor="middle" style={ink}>{word}</text>}</g>; })}
     {one && <g data-m="" transform={`translate(${one.xy[0] * k},${one.xy[1] * k})`} role="img" aria-label={`Chosen: ${one.label}`}><circle r={19.5} fill="var(--accent-soft)" stroke="var(--accent)" strokeWidth={2.5} /><Pin mode={one.mode} shape={one.shape} tone={one.tone} estimated={one.estimated} /><text y={33} textAnchor="middle" style={ink}>{words.get(one.id)}</text></g>}</>; }, [groups, names, words, one, view.k, hit, onSelect, size.w, size.h]);
   const lines = useMemo(() => <>{all.filter((m) => m.line && m.id !== selected && ((routes && !m.faint) || m.id === hover)).map((m) => <path key={m.id} d={trace(m.line!)} vectorEffect="non-scaling-stroke" stroke={m.id === hover ? COLOR[m.tone ?? ""] : m.flag ? COLOR[m.tone ?? ""] : "var(--ink-3)"} strokeOpacity={m.id === hover ? 1 : m.flag ? 0.55 : 0.3} strokeWidth={m.id === hover ? 2.2 : 1.3} />)}
     {one?.line && (() => { const [done, left] = cut(one.line, one.xy); return <><path d={trace(left)} vectorEffect="non-scaling-stroke" stroke="var(--accent)" strokeWidth={2.4} strokeDasharray="2 6" /><path d={trace(done)} vectorEffect="non-scaling-stroke" stroke="var(--accent)" strokeWidth={3.2} /></>; })()}</>, [all, one, selected, hover, routes]);

@@ -32,6 +32,13 @@ describe("starting up", () => {
   it("sets up an empty database with every migration and the example company", async () => {
     expect((await query("select id from schema_migrations order by id")).map((r) => r.id)).toEqual(migrations.map((m) => m.id)); expect((await query("select count(*) n from loads"))[0].n).toBeGreaterThan(500);
   });
+  it("the example company has no past event with a later date than now", async () => {
+    for (const { t, c, d } of await query("select c.table_name t, c.column_name c, c.data_type d from information_schema.columns c join pg_tables p on p.tablename=c.table_name and p.schemaname='public' where c.table_schema='public' and (c.column_name in ('at','issued_on','paid_on','actual_start','actual_end','filled_on') or c.column_name like '%\\_at')"))
+      expect([t, c, (await query(`select count(*) n from "${t}" where "${c}">${d === "date" ? "current_date" : "now()"}`))[0].n]).toEqual([t, c, 0]);
+  });
+  it.runIf(!base)("a question asked beside a transaction from inside it does not stop everything", async () => {
+    expect(await tx(async () => (await query("select 1 a"))[0].a + (await tx(async (q) => (await q("select 2 a"))[0].a)))).toBe(3); expect((await query("select 4 a"))[0].a).toBe(4);
+  }, 10_000);
   it("changes nothing when the set-up runs again", async () => {
     const before = await contents(query); await tx(async (q) => { for (const m of migrations) expect(await migrate(q, m)).toBe(false); await firstRun(q); }); expect(await contents(query)).toEqual(before);
   });

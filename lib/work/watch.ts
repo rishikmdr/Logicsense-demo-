@@ -5,7 +5,7 @@ import { along, pathFor, type Pt } from "../geo";
 import { deliver, sendWaiting } from "../connect/send";
 import { ships } from "../connect/ships";
 import { askPartner, raise } from "./moving";
-import { attachedText, closeAlert, missingFrom, think, toFields } from "./enquiries";
+import { closeAlert, extracted, storeParts, think, wordsOf, type toFields } from "./enquiries";
 import { draftPrice } from "./pricing";
 import { z } from "zod";
 import { aiConnected, answer, roomFor, timeLeft, withTime } from "../ai/claude";
@@ -75,8 +75,8 @@ export async function look(q: Q): Promise<number[]> {
     const gone = x.ends < today();
     await raise(q, { dedupe: `paper:${x.partner_id}:${x.kind}`, area: "partner", severity: gone ? "serious" : "warning", title: `${x.name}: ${x.kind.toLowerCase()} ${gone ? "has expired" : `ends on ${plainDay(x.ends)}`}`, detail: gone ? "This partner can't be released to move cargo until a new paper is recorded." : "", suggestion: "Ask the partner for the new paper.", partner_id: x.partner_id });
   }
-  for (const x of await q("select i.id, i.ref, i.total-i.paid left_, i.due_on, i.load_id, v.name from invoices i join vendors v on v.id=i.vendor_id where i.status='open' and i.due_on<$1", [today()]))
-    await raise(q, { dedupe: `overdue:${x.id}`, area: "money", severity: +new Date(x.due_on) < Date.now() - 30 * 864e5 ? "serious" : "warning", title: `${x.name} owes ${inr(x.left_)}, due ${plainDay(x.due_on)}`, detail: `Invoice ${x.ref}.`, suggestion: "Call the vendor, and check their credit before the next booking.", load_id: x.load_id });
+  for (const x of await q("select i.id, i.ref, i.total-i.credited-i.paid left_, i.due_on, i.load_id, l.branch_id, v.name from invoices i join vendors v on v.id=i.vendor_id join loads l on l.id=i.load_id where i.status='open' and i.due_on<$1", [today()]))
+    await raise(q, { dedupe: `overdue:${x.id}`, area: "money", severity: +new Date(x.due_on) < Date.now() - 30 * 864e5 ? "serious" : "warning", title: `${x.name} owes ${inr(x.left_)}, due ${plainDay(x.due_on)}`, detail: `Invoice ${x.ref}.`, suggestion: "Call the vendor, and check their credit before the next booking.", load_id: x.load_id, branch_id: x.branch_id });
   return outbox;
 }
 
@@ -138,15 +138,18 @@ export async function judgement(): Promise<void> {
 export interface Ahead { duplicate?: Awaited<ReturnType<typeof think>>; price?: Awaited<ReturnType<typeof draftPrice>>; update?: { text: string; on: string; read: Awaited<ReturnType<typeof readUpdate>> }; steps: AgentKey[]; next: string }
 /** New messages are read as they arrive and handed from agent to agent, so the details are waiting when a person opens them. */
 export async function readAhead(): Promise<void> {
-  for (const m of await query("select id, subject, body, partner_id, leg_id from messages where direction='in' and status='new' and extraction is null and created_at>now()-interval '3 days' order by id desc limit $1", [aiConnected() ? 6 : 30])) {
+  const list = await query("select * from messages where direction='in' and status='new' and extraction is null and created_at>now()-interval '3 days' order by id desc limit $1", [aiConnected() ? 6 : 30]);
+  for (const m of list) {
     // When time or the hourly limit runs out, the rest waits for the next turn or for the person who opens it.
     if (timeLeft() < 15_000 || (aiConnected() && !roomFor(true))) return;
-    let p: Awaited<ReturnType<typeof readMessage>>;
-    try { p = await readMessage(m.subject, `${m.body}\n${await attachedText(m.id)}`, today(), m.id); }
+    let p: Awaited<ReturnType<typeof readMessage>>; const w = await wordsOf(m);
+    try { p = await readMessage(w.subject, w.body, today(), m.id); }
     catch (e) { if (!(e instanceof Problem)) throw e; await query("update messages set extraction=$2 where id=$1 and extraction is null", [m.id, JSON.stringify({ held: true, why: e.message })]); continue; }
-    const fields = await toFields(query, p.reading), missing = await missingFrom(query, fields);
-    const [saved] = await query("update messages set extraction=$2 where id=$1 and extraction is null returning id", [m.id, JSON.stringify({ kind: p.reading.kind, company: p.reading.company, by: p.by, stamp: p.stamp, fields, missing })]);
-    if (saved) await handOn(m, p.reading.kind, fields, missing);
+    const x = await extracted(query, p, w), [saved] = await query("update messages set extraction=$2 where id=$1 and extraction is null returning id", [m.id, JSON.stringify(x)]);
+    if (!saved) continue;
+    await handOn(m, x.kind, x.fields, x.missing);
+    // The other loads of the same message are read in the same turn.
+    const parts = await storeParts(query, m, w); if (parts.length) list.push(...(await query("select * from messages where id=any($1) order by id", [parts])));
   }
 }
 /** The coordinator's part: who gets the message next, and where it stops for a person. */

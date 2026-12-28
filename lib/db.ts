@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { migrations } from "./schema";
 
 export type Row = Record<string, any>;
@@ -55,10 +56,15 @@ async function memory(): Promise<Driver> {
   const { PGlite } = await import("@electric-sql/pglite");
   const db = await PGlite.create({ parsers: { [NUMERIC]: Number, [INT8]: Number, [DATE]: (v: string) => v } });
   await db.exec(`set timezone='${TZ}'`);
+  // This engine has one connection. A question asked beside a transaction from inside it would wait for that transaction, which waits for the answer: everything stops for everyone. So it joins the transaction instead.
+  const inside = new AsyncLocalStorage<{ q: Q; open: boolean }>();
   return {
     kind: "memory",
-    query: async (sql, params) => (await db.query(sql, params as any[])).rows as any,
-    tx: (fn) => db.transaction((t) => fn(async (sql, params) => (await t.query(sql, params as any[])).rows as any)) as any,
+    query: async (sql, params) => { const at = inside.getStore(); return at?.open ? at.q(sql, params) : ((await db.query(sql, params as any[])).rows as any); },
+    tx: (fn) => {
+      const at = inside.getStore(); if (at?.open) return fn(at.q);
+      return db.transaction((t) => { const now = { q: (async (sql, params) => (await t.query(sql, params as any[])).rows as any) as Q, open: true }; return inside.run(now, () => fn(now.q)).finally(() => { now.open = false; }); }) as any;
+    },
     end: () => db.close(),
   };
 }

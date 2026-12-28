@@ -29,13 +29,16 @@ export function Plan() {
 /** One line for the whole journey, with a marker where the cargo is now. */
 function Route() {
   const { l } = useLoad(), { markers, places } = useMemo(() => {
+    // The same signs as on the monitoring map: square for stuck or cargo in danger, diamond for late.
+    const last = l.events.find((e: Any) => e.temperature != null)?.temperature, hot = last != null && l.temp_min != null && (last < l.temp_min || last > l.temp_max);
+    const state = (g: Any): Pick<Marker, "tone" | "shape" | "flag"> => { if (!g) return { tone: "" }; const h = g.planned_end && g.eta ? (+new Date(g.eta) - +new Date(g.planned_end)) / 36e5 : 0; return hot ? { tone: "bad", shape: "square", flag: `${last}°C` } : g.status === "held" ? { tone: "serious", shape: "square", flag: "held" } : h >= 1 ? { tone: h > 24 ? "serious" : "warn", shape: "diamond", flag: h > 47 ? `${Math.round(h / 24)} days late` : `${Math.round(h)} hour${Math.round(h) === 1 ? "" : "s"} late` } : { tone: "good" }; };
     const by = new Map<number, Any[]>(); for (const g of l.legs) by.set(g.load_id, [...(by.get(g.load_id) ?? []), g]); const stops = new Map<string, { name: string; at: [number, number] }>();
     const m: Marker[] = [...by.values()].map((legs) => { const path = legs.flatMap((g) => pathFor(g.mode, [g.flat, g.flon], [g.tlat, g.tlon])) as Pt[], live = legs.find((g) => ["moving", "held"].includes(g.status)), last = [...legs].reverse().find((g) => g.status === "done"); for (const g of legs) { stops.set(g.from, { name: short(g.from), at: [g.flat, g.flon] }); stops.set(g.to, { name: short(g.to), at: [g.tlat, g.tlon] }); }
       const share = live?.actual_start && live.eta ? Math.max(0.02, Math.min(0.97, (Date.now() - +new Date(live.actual_start)) / Math.max(1, +new Date(live.eta) - +new Date(live.actual_start)))) : 0, known = live?.lat != null && live.position_source && !["quiet", "example"].includes(live.position_source), at = live ? (known ? [live.lat, live.lon] : along(pathFor(live.mode, [live.flat, live.flon], [live.tlat, live.tlon]), share)) : last ? [last.tlat, last.tlon] : [legs[0].flat, legs[0].flon], g = live ?? last ?? legs[0];
-      return { id: String(g.load_id), at: at as [number, number], mode: g.mode, label: g.load_ref, sub: live ? `${MODE[g.mode]} to ${short(g.to)}, expected ${date(g.eta)}${known ? "" : ". Place worked out from the dates"}` : last ? `In ${short(g.to)}` : "Not started", tone: live?.status === "held" ? "bad" : live ? "good" : "", path: path as [number, number][], estimated: !!live && !known }; });
+      return { id: String(g.load_id), at: at as [number, number], mode: g.mode, label: g.load_ref, sub: live ? `${MODE[g.mode]} to ${short(g.to)}, expected ${date(g.eta)}${known ? "" : ". Place worked out from the dates"}` : last ? `In ${short(g.to)}` : "Not started", ...state(live), path: path as [number, number][], estimated: !!live && !known }; });
     return { markers: m, places: [...stops.values()] };
   }, [l.legs]);
-  return <div><WorldMap markers={markers} places={places} selected={markers[0]?.id} height={300} fit={l.legs.map((g: Any) => g.id).join()} /></div>;
+  return <div><WorldMap markers={markers} places={places} selected={markers[0]?.id} height={300} quick={false} fit={l.legs.map((g: Any) => g.id).join()} /></div>;
 }
 function Space({ share }: { share: boolean }) {
   const { l, run, can, done } = useLoad(), { ask } = useApp(), view = useView(share ? "space" : null, { id: l.id }), held = new Set(l.allocations.map((a: Any) => a.voyage_id)), [more, setMore] = useState(false);

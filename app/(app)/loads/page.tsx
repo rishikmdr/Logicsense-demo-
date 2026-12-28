@@ -1,5 +1,6 @@
 "use client";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { AlertTriangle, ChevronDown, Download } from "lucide-react";
 import { Badge, cash, date, Empty, Loaded, num, PageHead, Panel, Segments, STAGE, StageBadge, Tabs, useApp, useQuery, useView, type Any } from "@/components/ui";
@@ -31,7 +32,7 @@ export default function Loads() {
       <label className="row" style={{ minHeight: 42 }}><input type="checkbox" checked={!!get("trouble")} onChange={(e) => set({ trouble: e.target.checked ? "1" : null })} />Needs attention</label>
       {filtered && <button className="btn quiet" onClick={clear}>Clear filters</button>}
     </div>
-    {board ? <div className="lboard">{OPEN_STAGES.map((s) => <Column key={s} stage={s} filters={filters} />)}</div> : <Panel pad={false}>
+    {board ? <div className="lboard">{OPEN_STAGES.map((s) => <Column key={s} stage={s} filters={filters} />)}</div> : <Panel pad={false} className="two-up lots">
       <Tabs value={stage} onChange={(k) => set({ stage: k })} tabs={[{ key: "", label: "All open", n: open }, ...[...OPEN_STAGES, ...FINISHED].map((s) => ({ key: s, label: STAGE[s][0], n: stages[s] }))]} />
       {view.error || !view.data ? <div className="body"><Loaded view={view}>{() => null}</Loaded></div> : !view.data.rows.length ? <Empty title="No loads here">{filtered ? <button className="btn" onClick={clear}>Clear filters</button> : <span>Loads start from enquiries in the inbox.</span>}</Empty> : <>
         <div className="scroll" style={{ opacity: view.loading ? 0.6 : 1 }}><table className="cards"><thead><tr>{COLS.map(([k, n]) => <th key={n} aria-sort={sort === k && k ? "ascending" : sort === `-${k}` ? "descending" : undefined}>{k ? <button onClick={() => by(k)}>{n}{(sort === k || sort === `-${k}`) && <ChevronDown size={13} style={{ transform: sort === k ? "rotate(180deg)" : "" }} />}</button> : n}</th>)}</tr></thead>
@@ -40,10 +41,10 @@ export default function Loads() {
     </Panel>}</>;
 }
 function Row({ l }: { l: Any }) {
-  const { can } = useApp(), money = can("price.quote", "money.view", "profit.view");
-  return <tr><td style={{ minWidth: 230 }}><Link className="strong" href={`/loads/${l.id}`}>{l.ref}</Link><div>{l.title}</div>{money && l.price ? <div className="small muted">{cash(l.price, l.currency ?? "INR")}{l.vendor ? `, ${l.vendor}` : ""}</div> : l.vendor ? <div className="small muted">{l.vendor}</div> : null}</td>
+  const { can } = useApp(), router = useRouter(), money = can("price.quote", "money.view", "profit.view");
+  return <tr data-link="" onClick={(e) => { if (!(e.target as HTMLElement).closest("a,button") && !getSelection()?.toString()) router.push(`/loads/${l.id}`); }}><td style={{ minWidth: 230 }}><Link className="strong" href={`/loads/${l.id}`}>{l.ref}</Link><div>{l.title}</div>{money && l.price ? <div className="small muted">{cash(l.price, l.currency ?? "INR")}{l.vendor ? `, ${l.vendor}` : ""}</div> : l.vendor ? <div className="small muted">{l.vendor}</div> : null}</td>
     <td data-label="Stage"><StageBadge stage={l.stage} />{l.parent_id && <div className="small muted">Part of a bigger load</div>}</td><td data-label="Quantity">{quantity(l)}</td><td data-label="Vendors asking">{l.vendors || "—"}</td>
-    <td data-label="Run by">{l.owner ?? "Nobody yet"}<div className="small muted">{l.branch}</div></td><td data-label="Now">{where(l.leg, l.stage)}{l.leg?.eta && l.leg.status !== "planned" && <div className="small muted">Expected {date(l.leg.eta)}</div>}</td>
+    <td data-label="Run by"><span className="nowrap">{l.owner?.replace(" Example", "") ?? "Nobody yet"}</span><div className="small muted">{l.branch}</div></td><td data-label="Now">{where(l.leg, l.stage)}{l.leg?.eta && l.leg.status !== "planned" && <div className="small muted nowrap">Expected {date(l.leg.eta)}</div>}</td>
     <td data-label="Deliver by" className="nowrap">{date(l.deliver_by)}{late(l) && <div className="small bad strong">Late</div>}</td><td data-label={l.alerts || l.matches ? "Trouble" : undefined}><Trouble l={l} /></td></tr>;
 }
 const Trouble = ({ l }: { l: Any }) => l.alerts || l.matches ? <div className="stack tight" style={{ justifyItems: "start" }}>{l.alerts > 0 && <Badge tone="serious">{l.alerts} alert{l.alerts > 1 ? "s" : ""}</Badge>}{l.matches > 0 && <Badge tone="warn">Same load?</Badge>}</div> : null;

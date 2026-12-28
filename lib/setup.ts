@@ -18,7 +18,7 @@ export async function firstRun(q: Q) {
   await bulk(q, "locations", LOCATIONS.map(([name, country, kind, lat, lon, code, aliases]) => ({ name, country, kind, code, lat, lon, aliases, active: true })));
   await bulk(q, "surcharges", SURCHARGES.map((s) => ({ name: s.name, kind: s.kind, value: s.value, applies_to: s.applies, mode: s.mode ?? "", active: true })));
   const demo = process.env.DEMO_DATA !== "off";
-  for (const [k, v] of Object.entries({ fx: FX, margin: { target: 14 }, quote_days: 7, tax_pct: demo ? 18 : 0, features: { fleet: false }, company: { name: process.env.COMPANY_NAME || (demo ? "Example Logistics" : "Your company"), address: demo ? "Example address, Mumbai" : "", tax_id: "", bank: "" }, setup_done: true })) await q("insert into settings(key, value) values ($1,$2)", [k, JSON.stringify(v)]);
+  for (const [k, v] of Object.entries({ fx: FX, margin: { target: 14 }, quote_days: 7, tax_pct: demo ? 18 : 0, features: { fleet: false }, company: { name: process.env.COMPANY_NAME || (demo ? "Example Logistics" : "Your company"), address: demo ? "Example address, Mumbai" : "", tax_id: demo ? "EXAMPLE-0000" : "", bank: demo ? "Example Bank, Mumbai\nAccount name: Example Logistics\nAccount number: 0000 0000 0000" : "" }, setup_done: true })) await q("insert into settings(key, value) values ($1,$2)", [k, JSON.stringify(v)]);
   if (demo) { const { seed } = await import("./demo"); await seed(q); } else await q("insert into branches(name) values ('Head office')");
   await firstAdmin(q);
 }

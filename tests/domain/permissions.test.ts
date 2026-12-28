@@ -41,7 +41,7 @@ function leaks(x: unknown, at = ""): string[] {
   return Object.entries(x).flatMap(([k, v]) => [...(SECRET.test(k) && v != null && typeof v !== "boolean" && !(Array.isArray(v) && !v.length) ? [`${at}.${k}`] : []), ...leaks(v, `${at}.${k}`)]);
 }
 /** The permission that opens these is itself about these costs. */
-const ALLOWED: Record<string, { needs: string; keys: RegExp }[]> = { fleet: [{ needs: "fleet.manage", keys: /./ }], admin: [{ needs: "admin.setup", keys: /settings|margin/ }], rates: [{ needs: "rates.manage", keys: /./ }] };
+const ALLOWED: Record<string, { needs: string; keys: RegExp }[]> = { fleet: [{ needs: "fleet.manage", keys: /./ }], admin: [{ needs: "admin.setup", keys: /settings|margin/ }], rates: [{ needs: "rates.manage", keys: /./ }], company: [{ needs: "target.edit", keys: /targets/ }, { needs: "admin.setup", keys: /targets/ }] };
 describe("cost, margin, profit and saving stay hidden", () => {
   it("the check itself finds them for someone who may see them", async () => { expect(leaks(await look(TARA, "load", PARAMS.load)).length).toBeGreaterThan(0); expect(leaks(await look(TARA, "price", PARAMS.price)).length).toBeGreaterThan(0); });
   it.each(listViews().map((v) => v.name))("%s", async (name) => {

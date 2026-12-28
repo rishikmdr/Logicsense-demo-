@@ -454,4 +454,44 @@ exception when undefined_file or feature_not_supported or insufficient_privilege
 end $$;
 `,
   },
+  {
+    // Setting targets got its own permission. The person at the top of the company gets it: whoever already sees and does everything outside administration, whatever the persona is called.
+    id: "006_targets",
+    sql: `update personas set permissions = permissions || '["target.edit"]'::jsonb where not permissions @> '["target.edit"]'::jsonb and permissions @> '["company.view","profit.view","money.invoice","money.bill","money.approve_bill","credit.change","fleet.manage","history.view"]'::jsonb;`,
+  },
+  {
+    // Closing and reopening enquiries, credit notes, alerts that are kept up to date, how cargo arrived, and own vehicles on a leg.
+    id: "007_corrections",
+    sql: `
+alter table enquiries add column closed_reason text not null default '', add column closed_from text not null default '';
+alter table alerts add column last_seen_at timestamptz, add column times_seen int not null default 1;
+alter table loads add column delivered_qty numeric check (delivered_qty >= 0), add column delivery_result text not null default '' check (delivery_result in ('','complete','short','damaged'));
+alter table legs add column outcome text not null default '' check (outcome in ('','short','damaged','returned','handed_over')), add column vehicle_id int references vehicles(id);
+create index on legs(vehicle_id);
+create sequence ref_credit start 1001;
+create table credit_notes (
+  id serial primary key, ref text not null unique, invoice_id int not null references invoices(id), load_id int not null references loads(id), vendor_id int not null references vendors(id),
+  amount numeric(18,2) not null check (amount > 0), tax_pct numeric not null default 0, total numeric(18,2) not null check (total > 0), reason text not null, issued_on date not null, created_by int references users(id), created_at timestamptz not null default now());
+create index on credit_notes(invoice_id); create index on credit_notes(load_id); create index on credit_notes(vendor_id); create index on credit_notes(created_by);
+alter table invoices add column credited numeric(18,2) not null default 0, add constraint invoices_credit_within_total check (credited >= 0 and credited <= total + 0.01);
+drop view load_money;
+create view load_money as
+select l.id load_id, l.price + coalesce(ch.billable,0) - coalesce(cn.credited,0) revenue,
+  (case when coalesce(g.n,0)=0 then coalesce(q.cost_inr,0)
+        when l.stage in ('delivered','invoiced','closed') or (g.starts and g.ends) then g.cost + coalesce(q.extras,0)
+        else greatest(coalesce(q.cost_inr,0), g.cost + coalesce(q.extras,0)) end) + coalesce(ch.spent,0) + coalesce(cl.lost,0) cost
+from loads l
+left join lateral (select min(a.cost_inr) cost_inr, sum((e->>'amount')::numeric) extras from quotes a left join lateral jsonb_array_elements(a.breakdown->'extras') e on true where a.load_id=l.id and a.status='accepted') q on true
+left join lateral (select count(*) n, sum(coalesce(b.cost, x.agreed_cost)) cost, bool_or(x.from_id=l.origin_id) and l.stage<>'booked' starts, bool_or(x.to_id=l.dest_id) ends
+  from (select l.id union all select k.id from loads k where k.parent_id=l.id) f join legs x on x.load_id=f.id
+  left join lateral (select sum(coalesce(approved,billed)) cost from partner_bills where leg_id=x.id and status<>'disputed') b on true where x.status<>'cancelled') g on true
+left join lateral (select sum(c.amount) spent, sum(c.amount) filter (where c.bill_vendor) billable from (select l.id union all select k.id from loads k where k.parent_id=l.id) f join charges c on c.load_id=f.id) ch on true
+left join lateral (select sum(settled) lost from claims where load_id=l.id and against='us' and status='settled') cl on true
+left join lateral (select sum(amount) credited from credit_notes where load_id=l.id) cn on true
+where l.parent_id is null and l.price is not null;
+-- Legs that were removed no longer take up a number, so the ones that stay count 1, 2, 3.
+update legs set seq = seq + 100000 where load_id in (select load_id from legs where status = 'cancelled');
+update legs g set seq = n.k from (select id, case when status = 'cancelled' then 1000 else 0 end + row_number() over (partition by load_id, status = 'cancelled' order by seq) k from legs where seq > 100000) n where n.id = g.id;
+`,
+  },
 ];

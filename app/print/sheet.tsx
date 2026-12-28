@@ -19,7 +19,10 @@ export const Missing = ({ text }: { text: string }) => <main className="sheet-pa
 export function Sheet({ company, back, kind, title, stamp, children }: { company: Row; back: string; kind: string; title: string; stamp?: string; children: ReactNode }) {
   return <main className="sheet-page"><title>{`${title} · ${company.name}`}</title><div className="sheet-bar noprint"><Link className="btn" href={back}>Back to LogiSense</Link><PrintButton label={`Print ${kind.toLowerCase()}`} /></div>
     <article className="sheet">{demoMode() && <p className="example">Example. This is not a real {kind.toLowerCase()}. All names and figures are made up.</p>}
-      <header className="row top between" style={{ flexWrap: "wrap", gap: 20 }}><div><h2 style={{ fontSize: 20 }}>{company.name}</h2>{company.address && <p className="muted pre">{company.address}</p>}{company.tax_id && <p className="muted">Tax number: {company.tax_id}</p>}</div><div><h1>{kind}</h1><p className="strong">{title}</p>{stamp && <p className="strong">{stamp}</p>}</div></header>
+      <header className="sheet-head"><div><h2>{company.name}</h2>{company.address && <p className="pre">{company.address}</p>}{company.tax_id && <p>Tax number: {company.tax_id}</p>}</div><div className="right"><h1>{kind}</h1><p className="strong">{title}</p>{stamp && <p className="sheet-stamp">{stamp}</p>}</div></header>
       {children}</article></main>;
 }
-export const Facts = ({ rows }: { rows: [string, ReactNode][] }) => <dl className="facts">{rows.filter(([, v]) => v).map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>;
+/** Who it is for on the left, its dates and numbers on the right. */
+export const Top = ({ label, who, rows }: { label: string; who: ReactNode[]; rows: [string, ReactNode][] }) => <div className="sheet-top"><div>{who.some(Boolean) && <><p className="muted">{label}</p>{who.filter(Boolean).map((w, k) => <p key={k} className={k ? undefined : "strong"} style={k ? undefined : { fontSize: 16 }}>{w}</p>)}</>}</div><dl>{rows.filter(([, v]) => v).map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl></div>;
+/** The sums under the lines, kept together on one page. */
+export const Sums = ({ rows }: { rows: { k: string; v: string; big?: boolean }[] }) => <dl className="sheet-sums">{rows.map((r) => <div key={r.k} className={r.big ? "big" : undefined}><dt>{r.k}</dt><dd>{r.v}</dd></div>)}</dl>;

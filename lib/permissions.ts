@@ -44,6 +44,7 @@ export const PERMISSIONS = [
   ]},
   { group: "Company", items: [
     ["company.view", "See the company view"],
+    ["target.edit", "Set revenue and margin targets"],
     ["export.data", "Download data to Excel"],
     ["import.data", "Import data from Excel"],
     ["ai.ask", "Ask the assistant questions"],

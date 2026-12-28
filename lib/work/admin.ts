@@ -4,7 +4,8 @@ import { canSeeLoad, command, Ctx, day, execute, id, MODES, money, optDay, optId
 import { query, type Row } from "../db";
 import { ALL_PERMISSIONS, HOMES, PERMISSION_LABEL } from "../permissions";
 import { UNITS } from "../catalog";
-import { endOtherSessions, hashPassword, passwordProblem, sha, userById } from "../auth";
+import { tooOften } from "../guard";
+import { endOtherSessions, endSessions, hashPassword, passwordProblem, sha, userById } from "../auth";
 
 const gone = (what: string) => new Problem(`That ${what} no longer exists.`, 404);
 
@@ -40,40 +41,67 @@ export async function approve(approvalId: number, user: User, note: string): Pro
 }
 
 /* ---------------------------------- People and personas ---------------------------------- */
-async function keepAnAdmin(c: Ctx) { /* One check at a time, or two administrators could remove each other at the same moment. */ await c.q("select pg_advisory_xact_lock(74121)"); const [{ n }] = await c.q("select count(distinct u.id) n from users u join user_personas up on up.user_id=u.id join personas p on p.id=up.persona_id where u.active and p.active and p.permissions ? 'admin.people'"); if (!n) throw new Problem("At least one active person must be able to manage people. Give someone else that permission first.", 409); }
+/** Who may do what, for everyone, as the database has it now. */
+type Access = Map<number, { active: boolean; branch_id: number | null; has: string[] }>;
+const access = async (c: Ctx): Promise<Access> => new Map((await c.q("select u.id, u.active, u.branch_id, coalesce(jsonb_agg(distinct x.p) filter (where x.p is not null),'[]') has from users u left join user_personas up on up.user_id=u.id left join personas p on p.id=up.persona_id and p.active left join lateral jsonb_array_elements_text(p.permissions) x(p) on true group by u.id")).map((r) => [r.id, r as any]));
+const ADMIN = ALL_PERMISSIONS.filter((p) => p.startsWith("admin.")), full = (has: string[]) => ADMIN.every((p) => has.includes(p));
+const above = (has: string[], mine: string[]) => has.filter((p) => !mine.includes(p)), named = (ps: string[]) => ps.slice(0, 3).map((p) => (PERMISSION_LABEL[p] ?? p).toLowerCase()).join("; ") + (ps.length > 3 ? `; and ${ps.length - 3} more` : "");
+/** Who may give access. Nobody can raise their own. An administrator, who holds every administration permission, may give others anything. Anyone else who manages people can give only what they have, and can't touch people or personas that go further. */
+async function changeAccess(c: Ctx) {
+  // One change at a time, or two administrators could remove each other at the same moment.
+  await c.q("select pg_advisory_xact_lock(74121)"); const before = await access(c), me = before.get(c.user.id), mine = me?.has ?? []; if (!me?.active || !mine.includes("admin.people")) throw new Problem("You can no longer manage people.", 403);
+  const admin = full(mine), some = (a: Access, test: (has: string[]) => boolean) => [...a.values()].some((u) => u.active && test(u.has));
+  return {
+    /** Stops a people manager from changing something that reaches further than they do. */
+    within(has: string[], what: string) { const more = admin ? [] : above(has, mine); if (more.length) throw new Problem(`${what} includes access you don't have yourself: ${named(more)}. Ask an administrator.`, 403); },
+    has: (id: number) => before.get(id)?.has ?? [],
+    place(old: number | null, now: number | null) { if (!admin && now !== old && now && now !== me!.branch_id && !mine.includes("load.view_all")) throw new Problem("You can only add people to your own branch. Ask an administrator.", 403); },
+    async finish() {
+      const after = await access(c), own = after.get(c.user.id)!;
+      if (!some(after, (h) => h.includes("admin.people"))) throw new Problem("At least one active person must be able to manage people. Give someone else that permission first.", 409);
+      if (some(before, full) && !some(after, full)) throw new Problem("At least one active person must keep every administration permission. Give someone else all of them first.", 409);
+      const more = above(own.has, mine); if (more.length) throw new Problem(`You can't give yourself more access. This would add: ${named(more)}. Ask another administrator.`, 403);
+      if (own.branch_id !== me!.branch_id && !mine.includes("load.view_all")) throw new Problem("You can't move yourself to another branch. Ask another administrator.", 403);
+    },
+  };
+}
 command({
   name: "persona.save", title: "Save a persona", permission: "admin.people", schema: z.object({ id: optId, name: text(60).min(2), description: text(300).default(""), permissions: z.array(z.string()).max(100), home: z.string().refine((h) => HOMES.some((x) => x[0] === h), "Choose a first screen.").default("loads"), active: z.boolean().default(true) }),
   async run(c, a) {
     const bad = a.permissions.filter((p) => !ALL_PERMISSIONS.includes(p)); if (bad.length) throw new Problem(`Unknown permission: ${bad.join(", ")}.`);
-    const p = JSON.stringify([...new Set(a.permissions)]), v = [a.name, a.description, p, a.home, a.active]; let before: string[] = [];
+    const p = JSON.stringify([...new Set(a.permissions)]), v = [a.name, a.description, p, a.home, a.active], who = await changeAccess(c); let before: string[] = [];
     if (a.id) before = (await c.one("select permissions from personas where id=$1 for update", [a.id])).permissions;
+    who.within([...before, ...a.permissions], "This persona");
     const [r] = a.id ? await c.q("update personas set name=$1, description=$2, permissions=$3, home=$4, active=$5 where id=$6 returning id", [...v, a.id]) : await c.q("insert into personas(name,description,permissions,home,active) values ($1,$2,$3,$4,$5) returning id", v);
-    await keepAnAdmin(c);
+    await who.finish();
     const add = a.permissions.filter((x) => !before.includes(x)), gone = before.filter((x) => !a.permissions.includes(x));
     await c.log("persona.saved", "persona", r.id, `${a.id ? "Changed" : "Created"} persona ${a.name}${add.length && a.id ? `. Added: ${add.map((x) => PERMISSION_LABEL[x]).join("; ")}` : ""}${gone.length ? `. Removed: ${gone.map((x) => PERMISSION_LABEL[x] ?? x).join("; ")}` : ""}`); return r;
   },
 });
 command({
   name: "persona.remove", title: "Remove a persona", permission: "admin.people", schema: z.object({ id }),
-  async run(c, a) { const p = await c.one("select * from personas where id=$1", [a.id]); const [{ n }] = await c.q("select count(*) n from user_personas where persona_id=$1", [a.id]); if (n) throw new Problem(`${n} ${n === 1 ? "person has" : "people have"} this persona. Move them first.`, 409); await c.q("delete from personas where id=$1", [a.id]); await c.log("persona.removed", "persona", a.id, `Removed persona ${p.name}`); },
+  async run(c, a) { const who = await changeAccess(c), p = await c.one("select * from personas where id=$1", [a.id]); who.within(p.permissions, "This persona"); const [{ n }] = await c.q("select count(*) n from user_personas where persona_id=$1", [a.id]); if (n) throw new Problem(`${n} ${n === 1 ? "person has" : "people have"} this persona. Move them first.`, 409); await c.q("delete from personas where id=$1", [a.id]); await c.log("persona.removed", "persona", a.id, `Removed persona ${p.name}`); },
 });
 command({
   name: "user.save", title: "Save a person", permission: "admin.people", schema: z.object({ id: optId, name: text(80).min(2), email: z.string().trim().toLowerCase().email("Use a full email address."), phone: text(40).default(""), branch_id: optId, persona_ids: z.array(id).min(1, "Choose at least one persona."), active: z.boolean().default(true), password: z.string().max(200).default("") }),
   async prepare(a) { if (!a.id || a.password) { const p = passwordProblem(a.password); if (p) throw new Problem(p); return hashPassword(a.password); } return ""; },
   async run(c, a, hash: string) {
     if (a.id === c.user.id && !a.active) throw new Problem("You can't switch off your own account.");
-    let uid = a.id;
-    if (uid) { await c.one("select id from users where id=$1 for update", [uid]); await c.q("update users set name=$2, email=$3, phone=$4, branch_id=$5, active=$6 where id=$1", [uid, a.name, a.email, a.phone, a.branch_id, a.active]); if (hash) await c.q("update users set password_hash=$2, must_change_password=true, failed_logins=0, locked_until=null where id=$1", [uid, hash]); if (!a.active || hash) await c.q("delete from sessions where user_id=$1", [uid]); }
+    if (a.id === c.user.id && hash) throw new Problem("Change your own password from the menu under your name.");
+    let uid = a.id; const who = await changeAccess(c), old = uid ? await c.one("select branch_id from users where id=$1 for update", [uid]) : null;
+    if (uid) who.within(who.has(uid), a.id === c.user.id ? "Your account" : `The account of ${a.name}`); who.place(old?.branch_id ?? null, a.branch_id);
+    for (const p of await c.q("select name, permissions from personas where id=any($1)", [a.persona_ids])) who.within(p.permissions, `The persona ${p.name}`);
+    if (uid) { await c.q("update users set name=$2, email=$3, phone=$4, branch_id=$5, active=$6 where id=$1", [uid, a.name, a.email, a.phone, a.branch_id, a.active]); if (hash) await c.q("update users set password_hash=$2, must_change_password=true, failed_logins=0, locked_until=null where id=$1", [uid, hash]); }
     else uid = (await c.q("insert into users(name,email,phone,branch_id,active,password_hash,must_change_password) values ($1,$2,$3,$4,$5,$6,true) returning id", [a.name, a.email, a.phone, a.branch_id, a.active, hash]))[0].id;
     await c.q("delete from user_personas where user_id=$1", [uid]); for (const p of new Set(a.persona_ids)) await c.q("insert into user_personas values ($1,$2)", [uid, p]);
     if (!a.active) { const [{ n }] = await c.q("select (select count(*) from loads where (owner_id=$1 or supervisor_id=$1) and stage not in ('closed','lost','cancelled'))+(select count(*) from messages where owner_id=$1 and direction='in' and status='new') n", [uid]); if (n) c.warnings.push(`${a.name} still has ${n} open load${n === 1 ? "" : "s"} or message${n === 1 ? "" : "s"}. Hand them to someone else.`); }
-    await keepAnAdmin(c); const ps = await c.q("select name from personas where id=any($1)", [a.persona_ids]);
-    await c.log("user.saved", "user", uid, `${a.id ? "Changed" : "Added"} ${a.name}: ${ps.map((p) => p.name).join(", ")}${a.active ? "" : ", switched off"}`); return { id: uid };
+    await who.finish(); if (a.id && (!a.active || hash)) await endSessions(c.q, a.id); const ps = await c.q("select name from personas where id=any($1)", [a.persona_ids]);
+    await c.log("user.saved", "user", uid, `${a.id ? "Changed" : "Added"} ${a.name}: ${ps.map((p) => p.name).join(", ")}${a.active ? "" : ", switched off"}${a.id && hash ? ", new password given" : ""}`); return { id: uid };
   },
 });
 command({
   name: "password.change", title: "Change your password", permission: null, schema: z.object({ current: z.string().max(200), next: z.string().max(200) }),
-  async prepare(a, u) { const p = passwordProblem(a.next); if (p) throw new Problem(p); const { checkPassword } = await import("../auth"); const [x] = await query("select password_hash from users where id=$1", [u.id]); if (!(await checkPassword(a.current, x.password_hash))) throw new Problem("The current password is not right."); return hashPassword(a.next); },
+  async prepare(a, u) { if (tooOften(`change:${u.id}`, 10, 15)) throw new Problem("Too many tries. Wait 15 minutes.", 429); const p = passwordProblem(a.next); if (p) throw new Problem(p); if (a.next === a.current) throw new Problem("Choose a password that is different from the current one."); const { checkPassword } = await import("../auth"); const [x] = await query("select password_hash from users where id=$1", [u.id]); if (!(await checkPassword(a.current, x.password_hash))) throw new Problem("The current password is not right."); return hashPassword(a.next); },
   async run(c, _a, h: string) { await c.q("update users set password_hash=$2, must_change_password=false where id=$1", [c.user.id, h]); await endOtherSessions(c.q, c.user.id); await c.log("password.changed", "user", c.user.id, `${c.user.name} changed their password`); },
 });
 
@@ -82,10 +110,10 @@ command({
   name: "rule.save", title: "Change a rule", permission: "admin.rules", schema: z.object({ key: z.string(), mode: z.enum(["off", "warn", "approval", "stop"]), params: z.record(z.string(), z.coerce.number().min(0).max(1000)).default({}), override_permission: z.string().default("") }),
   async run(c, a) {
     const r = await c.one("select * from rules where key=$1 for update", [a.key]); if (r.fixed) throw new Problem("This rule is fixed by law and can't be changed.", 403);
-    if (a.mode === "approval" && !ALL_PERMISSIONS.includes(a.override_permission || r.override_permission)) throw new Problem("Choose who may approve exceptions.");
+    if ((a.mode === "approval" || a.override_permission) && !ALL_PERMISSIONS.includes(a.override_permission || r.override_permission)) throw new Problem("Choose who may approve exceptions.");
     const params = Object.fromEntries(Object.keys(r.params).map((k) => [k, a.params[k] ?? r.params[k]]));
     await c.q("update rules set mode=$2, params=$3, override_permission=$4 where key=$1", [a.key, a.mode, JSON.stringify(params), a.override_permission || r.override_permission]);
-    await c.log("rule.changed", "rule", null, `${r.name}: ${r.mode} to ${a.mode}${JSON.stringify(params) !== JSON.stringify(r.params) ? `, ${Object.entries(params).map(([k, v]) => `${k} ${v}`).join(", ")}` : ""}`, { data: { before: { mode: r.mode, params: r.params }, after: { mode: a.mode, params } } });
+    await c.log("rule.changed", "rule", null, `${r.name}: ${r.mode} to ${a.mode}${JSON.stringify(params) !== JSON.stringify(r.params) ? `, ${Object.entries(params).map(([k, v]) => `${k} ${v}`).join(", ")}` : ""}${a.override_permission && a.override_permission !== r.override_permission ? `. Exceptions are now for people who can: ${PERMISSION_LABEL[a.override_permission].toLowerCase()}` : ""}`, { data: { before: { mode: r.mode, params: r.params }, after: { mode: a.mode, params } } });
   },
 });
 const q = z.object({ key: text(40).min(1), label: text(160).min(1), kind: z.enum(["text", "number", "yesno"]), required: z.boolean().default(false) }), doc = z.object({ kind: text(100).min(2), legal: z.boolean().default(false), phase: z.enum(["dispatch", "delivery"]).default("dispatch") }), chk = z.object({ name: text(120).min(2), phase: z.enum(["dispatch", "delivery"]).default("dispatch") });
@@ -104,7 +132,7 @@ command({
   name: "settings.save", title: "Save settings", permission: "admin.setup", schema: z.object({ company: z.object({ name: text(100).min(2), address: text(300).default(""), tax_id: text(40).default(""), bank: text(300).default("") }), fx: z.record(z.enum(["INR", "USD", "EUR", "GBP", "AED", "SGD"]), z.coerce.number().positive()), margin: z.object({ target: z.coerce.number().min(0).max(80) }), quote_days: z.coerce.number().int().min(1).max(90), tax_pct: z.coerce.number().min(0).max(50), features: z.object({ fleet: z.boolean().default(false) }) }).partial({ company: true, fx: true, margin: true, quote_days: true, tax_pct: true, features: true }),
   async run(c, a) { for (const [k, v] of Object.entries(a)) if (v !== undefined) await c.q("insert into settings(key,value) values ($1,$2) on conflict (key) do update set value=$2, updated_at=now()", [k, JSON.stringify(k === "fx" ? { ...(v as Row), INR: 1 } : v)]); await c.log("settings.saved", "settings", null, `Changed settings: ${Object.keys(a).join(", ").replaceAll("_", " ")}`, { data: a }); },
 });
-command({ name: "target.save", title: "Save a target", permission: "admin.setup", schema: z.object({ year: z.coerce.number().int().min(2000).max(2100), quarter: z.coerce.number().int().min(1).max(4), revenue: money, margin_pct: z.coerce.number().min(0).max(100) }), async run(c, a) { await c.q("insert into targets values ($1,$2,$3,$4) on conflict (year,quarter) do update set revenue=$3, margin_pct=$4", [a.year, a.quarter, a.revenue, a.margin_pct]); await c.log("target.saved", "settings", null, `Target for quarter ${a.quarter} of ${a.year} saved`); } });
+command({ name: "target.save", title: "Save a target", permission: ["target.edit", "admin.setup"], schema: z.object({ year: z.coerce.number().int().min(2000).max(2100), quarter: z.coerce.number().int().min(1).max(4), revenue: money, margin_pct: z.coerce.number().min(0).max(100) }), async run(c, a) { await c.q("insert into targets values ($1,$2,$3,$4) on conflict (year,quarter) do update set revenue=$3, margin_pct=$4", [a.year, a.quarter, a.revenue, a.margin_pct]); await c.log("target.saved", "settings", null, `Target for quarter ${a.quarter} of ${a.year} saved`); } });
 command({
   name: "rate.save", title: "Save a rate", permission: "rates.manage", schema: z.object({ id: optId, partner_id: id, mode: z.enum(MODES), origin_id: id, dest_id: id, category: text(40).default("any"), unit: z.string().refine((u) => Object.hasOwn(UNITS, u), "Choose a unit."), band_from: money.default(0), band_to: optNum, rate: z.coerce.number().positive("Enter the rate."), currency: z.enum(["INR", "USD", "EUR", "GBP", "AED", "SGD"]).default("INR"), min_charge: money.default(0), valid_from: day, valid_to: day, transit_days: z.coerce.number().min(0).max(200), note: text(200).default(""), active: z.boolean().default(true) }),
   async run(c, a) {

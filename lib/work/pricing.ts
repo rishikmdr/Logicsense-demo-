@@ -115,7 +115,8 @@ command({
     }
     if (until < today()) throw new Problem("That partner price has already ended.");
     const fx = s.fx[a.currency]; if (!fx) throw new Problem(`There is no exchange rate for ${a.currency}. Add it in Settings first.`); let price = suggested;
-    if (a.price != null && Math.abs(a.price * fx - suggested) > Math.max(1, fx)) { c.need("price.change"); price = r2(a.price * fx); if (!c.reason.trim() && !c.approved.length) throw new Problem("You changed the calculated price. Add a reason, so the next person understands.", 428, { needsReason: true, canOverride: true, breaches: [{ name: "Price changed by hand", detail: "Say why this price is right." }] }); }
+    // The calculated price is shown to the paisa. Anything else a person types is their own price, however close it is.
+    if (a.price != null && r2(a.price) !== r2(suggested / fx)) { c.need("price.change"); price = r2(a.price * fx); if (!c.reason.trim() && !c.approved.length) throw new Problem("You changed the calculated price. Add a reason, so the next person understands.", 428, { needsReason: true, canOverride: true, breaches: [{ name: "Price changed by hand", detail: "Say why this price is right." }] }); }
     if (price <= 0) throw new Problem("The price must be more than zero.");
     const min = await c.rule("min_margin"), margin = marginOf(price, cost);
     await c.check("min_margin", margin < (min.params.percent ?? 0), "This price is below the company's minimum margin.");
@@ -193,7 +194,7 @@ command({
 const list = z.array(text(40)).max(500).default([]);
 export async function creditUsed(q: Q, vendorId: number): Promise<number> {
   // Until the main invoice is made, the whole price counts, less any advance already received.
-  const [r] = await q(`select coalesce((select sum(i.total-i.paid) from invoices i where i.vendor_id=$1 and i.status='open' and (i.kind<>'advance' or exists (select 1 from invoices f where f.load_id=i.load_id and f.kind='freight' and f.status<>'cancelled'))),0) + coalesce((select sum(b.price_inr - coalesce((select sum(i.paid) from invoices i where i.load_id=l.id and i.kind='advance' and i.status<>'cancelled'),0)) from bookings b join loads l on l.id=b.load_id where b.vendor_id=$1 and b.status='active' and l.stage in ('booked','planned','moving','delivered') and not exists (select 1 from invoices i where i.load_id=l.id and i.kind='freight' and i.status<>'cancelled')),0) used`, [vendorId]);
+  const [r] = await q(`select coalesce((select sum(i.total-i.credited-i.paid) from invoices i where i.vendor_id=$1 and i.status='open' and (i.kind<>'advance' or exists (select 1 from invoices f where f.load_id=i.load_id and f.kind='freight' and f.status<>'cancelled'))),0) + coalesce((select sum(b.price_inr - coalesce((select sum(i.paid) from invoices i where i.load_id=l.id and i.kind='advance' and i.status<>'cancelled'),0)) from bookings b join loads l on l.id=b.load_id where b.vendor_id=$1 and b.status='active' and l.stage in ('booked','planned','moving','delivered') and not exists (select 1 from invoices i where i.load_id=l.id and i.kind='freight' and i.status<>'cancelled')),0) used`, [vendorId]);
   return r2(r.used);
 }
 command({

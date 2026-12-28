@@ -60,8 +60,8 @@ export class Ctx {
     await this.q("insert into history(user_id, actor, action, entity, entity_id, load_id, summary, reason, data) values ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
       [this.user.id || null, this.user.name, action, entity, entityId, o.loadId ?? null, summary, o.reason ?? "", JSON.stringify(o.data ?? {})]);
   }
-  async ref(kind: "enquiry" | "load" | "quote" | "invoice" | "booking" | "claim") {
-    const prefix = { enquiry: "EN", load: "LD", quote: "QT", invoice: "INV", booking: "BK", claim: "CL" }[kind];
+  async ref(kind: "enquiry" | "load" | "quote" | "invoice" | "booking" | "claim" | "credit") {
+    const prefix = { enquiry: "EN", load: "LD", quote: "QT", invoice: "INV", booking: "BK", claim: "CL", credit: "CN" }[kind];
     const [{ n }] = await this.q(`select nextval('ref_${kind}') n`);
     return `${prefix}-${n}`;
   }
@@ -118,17 +118,17 @@ const plainError = (i: any): string => {
     default: return "This can't be used here.";
   }
 };
-function plainIssue(e: z.ZodError) {
+function plainIssue(e: z.ZodError, labels: Record<string, string> = {}) {
   const i = e.issues[0];
   const field = i.path.filter((p) => typeof p === "string").at(-1);
-  const label = field ? String(field).replace(/_id$/, "").replaceAll("_", " ") : "";
+  const label = field && Object.hasOwn(labels, field) ? labels[String(field)] : field ? String(field).replace(/_id$/, "").replaceAll("_", " ") : "";
   // People choose a vendor or a load from a list. They never see its number.
   const message = /(^|_)ids?$/.test(String(field ?? "")) && i.message.startsWith("Enter ") ? "Choose one." : i.message;
   return label ? `Check "${label}": ${message}` : message;
 }
 
-/** Check details without saving anything, for the import preview. */
-export function check(name: string, raw: unknown) { const p = commands.get(name)!.schema.safeParse(raw, { error: plainError }); if (!p.success) throw new Problem(plainIssue(p.error), 422); }
+/** Check details without saving anything, for the import preview. `labels` are the words the person sees for each field, such as the headings of their file. */
+export function check(name: string, raw: unknown, labels?: Record<string, string>) { const p = commands.get(name)!.schema.safeParse(raw, { error: plainError }); if (!p.success) throw new Problem(plainIssue(p.error, labels), 422); }
 export async function execute(name: string, raw: unknown, user: User, reason = "", approved: string[] = []): Promise<Row> {
   const cmd = commands.get(name);
   if (!cmd) throw new Problem("That action doesn't exist.", 404);
@@ -203,7 +203,7 @@ export const money = z.coerce.number().finite().min(0).max(1e12).transform(r2);
 export const measured = z.preprocess((v) => (v === "" || v === undefined || Number(v) === 0 ? null : v), z.coerce.number().finite().positive("Enter a number above zero.").max(1e9).nullable());
 export const optNum = z.preprocess((v) => (v === "" || v === undefined ? null : v), z.coerce.number().finite().min(0).max(1e12).nullable());
 export const text = (max = 300) => z.string().trim().max(max);
-export const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use a date.").refine((v) => { const d = new Date(v + "T00:00:00Z"); return !isNaN(+d) && d.toISOString().startsWith(v) && +v.slice(0, 4) >= 2000 && +v.slice(0, 4) <= 2100; }, "That date doesn't exist.");
+export const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Write the date like 2027-01-31.").refine((v) => { const d = new Date(v + "T00:00:00Z"); return !isNaN(+d) && d.toISOString().startsWith(v) && +v.slice(0, 4) >= 2000 && +v.slice(0, 4) <= 2100; }, "That date doesn't exist.");
 export const optDay = z.preprocess((v) => (v === "" || v === undefined ? null : v), day.nullable());
 export const when = z.preprocess((v) => (v === "" || v === undefined ? null : v), z.coerce.date().nullable());
 export const MODES = ["road", "rail", "sea", "air", "pipeline"] as const;

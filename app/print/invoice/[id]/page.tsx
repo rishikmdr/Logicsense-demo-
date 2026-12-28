@@ -1,13 +1,13 @@
-import { amount, day, Facts, Missing, paper, Sheet } from "../../sheet";
+import { amount, day, Missing, paper, Sheet, Sums, Top } from "../../sheet";
 
 export const dynamic = "force-dynamic";
 export default async function Page({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params, got = await paper("invoice", { id }, `/print/invoice/${encodeURIComponent(id)}`); if ("error" in got) return <Missing text={got.error} />;
   const i = got.d, left = i.total - i.paid;
   return <Sheet company={i.company} back={`/money?invoice=${i.id}`} kind="Invoice" title={i.ref} stamp={i.status === "cancelled" ? "Cancelled" : i.status === "paid" ? "Paid in full" : undefined}>
-    <Facts rows={[["To", <span key="to">{i.vendor}{i.contact && <><br />{i.contact}</>}{i.city && <><br />{i.city}</>}</span>], ["Invoice date", day(i.issued_on)], ["Due date", day(i.due_on)], ["Load", i.load_ref], ["Cargo and route", i.load_title]]} />
-    <table><thead><tr><th>Description</th><th className="num">Amount</th></tr></thead><tbody>{i.lines.map((l: { text: string; amount: number }, k: number) => <tr key={k}><td>{l.text}</td><td className="num">{amount(l.amount)}</td></tr>)}
-      <tr><td className="muted">Total before tax</td><td className="num">{amount(i.subtotal)}</td></tr>{i.tax_pct > 0 && <tr><td className="muted">Tax at {i.tax_pct}%</td><td className="num">{amount(i.total - i.subtotal)}</td></tr>}<tr className="total"><td>Total</td><td className="num">{amount(i.total)}</td></tr>
-      {i.paid > 0 && <><tr><td className="muted">Received so far</td><td className="num">{amount(-i.paid)}</td></tr><tr><td className="strong">Still to pay</td><td className="num strong">{amount(left)}</td></tr></>}</tbody></table>
-    <footer className="last stack tight">{i.status === "open" && <p>Please pay {amount(left)} by {day(i.due_on)} and quote {i.ref}.</p>}{i.company.bank && <p className="pre"><span className="strong">Bank details</span><br />{i.company.bank}</p>}</footer></Sheet>;
+    <Top label="Bill to" who={[i.vendor, i.contact, i.city]} rows={[["Invoice number", i.ref], ["Invoice date", day(i.issued_on)], ["Due date", day(i.due_on)], ["Our load number", i.load_ref]]} />
+    <div className="stack"><table><thead><tr><th>Description</th><th className="num">Amount (₹)</th></tr></thead><tbody>{i.lines.map((l: { text: string; amount: number }, k: number) => <tr key={k}><td>{l.text}{k === 0 && <span className="muted" style={{ display: "block" }}>{i.load_title}</span>}</td><td className="num">{amount(l.amount).replace("₹", "")}</td></tr>)}</tbody></table>
+      <Sums rows={[{ k: "Total before tax", v: amount(i.subtotal) }, ...(i.tax_pct > 0 ? [{ k: `Tax at ${i.tax_pct}%`, v: amount(i.total - i.subtotal) }] : []), { k: "Total", v: amount(i.total), big: i.paid <= 0 }, ...(i.paid > 0 ? [{ k: "Received so far", v: amount(-i.paid) }, { k: "Still to pay", v: amount(left), big: true }] : [])]} /></div>
+    {i.status === "open" && <section className="sheet-pay"><div><h3>How to pay</h3><p>Please pay {amount(left)} by {day(i.due_on)} and write {i.ref} with the payment.</p></div>{i.company.bank && <div><h3>Bank details</h3><p className="pre">{i.company.bank}</p></div>}</section>}
+    <footer className="last muted">{i.company.name}. All amounts are in Indian rupees.</footer></Sheet>;
 }

@@ -81,6 +81,7 @@ function partnerFor(cat: string, mode: string, from: string, second = false): nu
   return pid(second ? "Tamarind Shipping" : from === "Singapore" ? "Blue Banyan Lines" : "Marigold Ocean Services");
 }
 
+export const EXAMPLE_EMAILS = new Set(PEOPLE.map(([name]) => `${name.split(" ")[0].toLowerCase()}@example.com`));
 export async function seed(q: Q) {
   state = 20260401; const now = Date.now(), hash = await hashPassword(process.env.DEMO_PASSWORD || randomBytes(24).toString("base64url")), personas = new Map((await q("select id, name from personas")).map((p) => [p.name, p.id]));
   await bulk(q, "branches", BRANCHES.map(([name, city], i) => ({ id: i + 1, name, city, active: true })));
@@ -284,6 +285,9 @@ export async function seed(q: Q) {
   for (const t of ["messages", "alerts"]) for (const x of T[t]) { if (x.run) x.run_id = x.run.id; delete x.run; }
   for (const m of T.matches) { const r = T.agent_runs.find((x) => x.agent === "duplicate" && x.load_id === T.enquiries[m.enquiry_id - 1].load_id); if (r) m.stamp = { run: r.id, agent: "duplicate", by: "built-in", qa: r.qa, qa_by: r.qa_by, attempts: 1, notes: [], checks: r.checks }; }
 
+  // Nothing that has already happened may carry a later date than now, however the working hours above were rounded.
+  const PAST = /^(at|issued_on|paid_on|actual_start|actual_end|.*_at)$/, latest = new Date(now - 60_000).toISOString(), lastDay = new Date(now + 5.5 * HOUR).toISOString().slice(0, 10);
+  for (const rows of [...Object.values(T), book] as Row[][]) for (const x of rows) for (const k of Object.keys(x)) if (x[k] != null && PAST.test(k)) { if (/_on$/.test(k)) { if (String(x[k]).slice(0, 10) > lastDay) x[k] = lastDay; } else if (+new Date(x[k]) > now) x[k] = latest; }
   await bulk(q, "vendors", book);
   await bulk(q, "loads", T.loads.map(clean));
   for (const t of ["messages", "agent_runs", "enquiries", "quotes", "quote_recipients", "bookings", "legs", "allocations", "tracking_events", "load_documents", "load_checks", "invoices", "partner_bills", "payments", "charges", "claims", "matches", "notes", "alerts", "approvals", "handovers"]) await bulk(q, t, T[t]);

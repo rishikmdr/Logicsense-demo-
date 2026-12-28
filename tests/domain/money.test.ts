@@ -51,3 +51,21 @@ describe("claims and closing", () => {
   });
   it("the money page agrees with the invoices", async () => { const m = await look(OMAR, "money"), t = await one("select coalesce(sum(total-paid),0) t from invoices where status='open'"); expect(r2(m.invoices.filter((i: any) => i.status === "open").reduce((s: number, i: any) => s + i.total - i.paid, 0))).toBe(r2(t.t)); });
 });
+
+describe("putting money right", () => {
+  const charge = (id: number, o = {}) => act(OMAR, "charge.add", { load_id: id, kind: "Storage", amount: 2000, bill_vendor: true, ...o }), last = (id: number) => one("select * from charges where load_id=$1 order by id desc limit 1", [id]);
+  it("a wrong charge is corrected or removed until it is invoiced", async () => {
+    const l = await delivered(); await charge(l.id); const c = await last(l.id); await act(OMAR, "charge.change", { id: c.id, amount: 1500, bill_vendor: true, why: "Typed wrongly" }); expect((await last(l.id)).amount).toBe(1500);
+    await charge(l.id, { amount: 99 }); const x = await last(l.id); await refused(act(TARA, "charge.remove", { id: x.id, why: "Not mine" }), 403, /Someone else/); await act(OMAR, "charge.remove", { id: x.id, why: "Entered twice" });
+    const i = await act(OMAR, "invoice.create", { load_id: l.id }); expect(i.total).toBeCloseTo((l.total + 1500) * 1.18, 2); await refused(act(OMAR, "charge.change", { id: c.id, amount: 1, bill_vendor: true, why: "Too late" }), 409, /credit note/); await refused(act(OMAR, "charge.remove", { id: c.id, why: "Too late" }), 409, /credit note/);
+    expect((await query("select action from history where load_id=$1", [l.id])).map((h) => h.action)).toEqual(expect.arrayContaining(["charge.changed", "charge.removed"]));
+  });
+  it("a credit note takes money off a sent invoice without changing it", async () => {
+    const l = await invoiced(), before = await one("select lines, total from invoices where id=$1", [l.invoice]), was = (await one("select revenue from load_money where load_id=$1", [l.id])).revenue; await refused(act(TARA, "invoice.credit", { id: l.invoice, amount: 10, why: "No right" }), 403); await refused(act(OMAR, "invoice.credit", { id: l.invoice, amount: 9e9, why: "Too much" }), 400, /Only/);
+    const n = await act(OMAR, "invoice.credit", { id: l.invoice, amount: 1000, why: "Storage was charged by mistake" }); expect(n).toMatchObject({ total: 1180 }); expect(n.ref).toMatch(/^CN-/); expect(await one("select lines, total from invoices where id=$1", [l.invoice])).toEqual(before); expect((await one("select revenue from load_money where load_id=$1", [l.id])).revenue).toBe(was - 1000);
+    await refused(act(OMAR, "payment.receive", { invoice_id: l.invoice, amount: l.owed }), 400, /still owed/); await refused(act(OMAR, "invoice.cancel", { id: l.invoice, why: "Try again" }), 409, /credit note/);
+    await act(OMAR, "payment.receive", { invoice_id: l.invoice, amount: r2(l.owed - 1180) }); const p = await one("select id from payments where invoice_id=$1", [l.invoice]); expect((await one("select status from invoices where id=$1", [l.invoice])).status).toBe("paid");
+    const late = await raw(OMAR, "invoice.credit", { id: l.invoice, amount: 100, why: "Discount agreed" }); expect(late.warnings.join()).toMatch(/refund/); await act(OMAR, "payment.undo", { id: p.id, why: "Wrong bank line" }); expect(await one("select status, paid from invoices where id=$1", [l.invoice])).toEqual({ status: "open", paid: 0 });
+    const rest = r2((l.owed - 1180 - 118) / 1.18); await act(OMAR, "invoice.credit", { id: l.invoice, amount: rest, why: "Nothing is owed after all" }); expect((await one("select status from invoices where id=$1", [l.invoice])).status).toBe("paid");
+  });
+});

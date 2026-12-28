@@ -48,7 +48,7 @@ async function demandTotals(from: string): Promise<Row> {
 }
 /** The figures beside sales. Asked for at the same time, so nobody waits for one after the other. */
 const besideSales = (t: string, period: "month" | "quarter" | "year") => Promise.all([
-    query("select coalesce(sum(total-paid),0) total, coalesce(sum(total-paid) filter (where due_on<$1),0) overdue, coalesce(sum(total-paid) filter (where due_on<$1 and due_on>=$1::date-30),0) b1, coalesce(sum(total-paid) filter (where due_on<$1::date-30 and due_on>=$1::date-60),0) b2, coalesce(sum(total-paid) filter (where due_on<$1::date-60),0) b3 from invoices where status='open'", [t]),
+    query("select coalesce(sum(total-credited-paid),0) total, coalesce(sum(total-credited-paid) filter (where due_on<$1),0) overdue, coalesce(sum(total-credited-paid) filter (where due_on<$1 and due_on>=$1::date-30),0) b1, coalesce(sum(total-credited-paid) filter (where due_on<$1::date-30 and due_on>=$1::date-60),0) b2, coalesce(sum(total-credited-paid) filter (where due_on<$1::date-60),0) b3 from invoices where status='open'", [t]),
     query(`select l.stage, count(*) n, count(*) filter (where ${LATE}) late, coalesce(sum(l.price),0) value from loads l where l.parent_id is null and l.stage not in ('closed','lost','cancelled') group by 1`, [t]),
     demandTotals(span(period, t).from),
     query("select coalesce(sum(price),0) value, count(*) n from loads where parent_id is null and stage in ('booked','planned','moving')"),
@@ -62,7 +62,7 @@ export async function companyNumbers(u: User, period: "month" | "quarter" | "yea
   for (let i = 8; i >= 0; i--) { let q = now.quarter - i, y = now.year; while (q < 1) { q += 4; y--; } const a = quarterStart(y, q), b = new Date(+new Date(quarterStart(q === 4 ? y + 1 : y, q === 4 ? 1 : q + 1)) - 864e5).toISOString().slice(0, 10), g = targets.find((x) => x.year === y && x.quarter === q), sum = total(between(a, b)); if (!sum.loads && !quarters.length) continue; quarters.push({ year: y, quarter: q, label: `Q${q} ${fyLabel(y)}`, from: a, to: b, current: i === 0, ...hide(sum, show), target_revenue: g?.revenue ?? null, ...(show ? { target_margin: g?.margin_pct ?? null } : {}) }); }
   const months: Row[] = []; for (let i = 12; i >= 0; i--) { const a = ymd(+t.slice(0, 4), +t.slice(5, 7) - i), b = new Date(+new Date(ymd(+a.slice(0, 4), +a.slice(5, 7) + 1)) - 864e5).toISOString().slice(0, 10); months.push({ month: a, ...hide(total(between(a, b)), show) }); }
   const breakdown: Row = Object.fromEntries(Object.entries(groups).map(([k, rows]) => [k, rows.map((r) => ({ name: r.name, key: k === "route" ? r.key : Number(r.key ?? 0), ...hide(total([r]), show) })).sort((a, b) => b.revenue - a.revenue).slice(0, 300)]));
-  return { today: t, period, year_label: fyLabel(now.year), quarter: now.quarter, sees_profit: show, periods, quarters, months, breakdown, owed, steps, demand, ahead, ...(show ? { saved } : {}), win: { ...won, rate: won.won + won.lost ? Math.round((won.won / (won.won + won.lost)) * 100) : null, before: wonBefore[0].won + wonBefore[0].lost ? Math.round((wonBefore[0].won / (wonBefore[0].won + wonBefore[0].lost)) * 100) : null } };
+  return { today: t, period, year_label: fyLabel(now.year), quarter: now.quarter, sees_profit: show, periods, quarters, ...(u.permissions.some((p) => p === "target.edit" || p === "admin.setup") ? { targets } : {}), months, breakdown, owed, steps, demand, ahead, ...(show ? { saved } : {}), win: { ...won, rate: won.won + won.lost ? Math.round((won.won / (won.won + won.lost)) * 100) : null, before: wonBefore[0].won + wonBefore[0].lost ? Math.round((wonBefore[0].won / (wonBefore[0].won + wonBefore[0].lost)) * 100) : null } };
 }
 view("company", "company.view", async (u, p) => companyNumbers(u, p.period === "month" || p.period === "quarter" ? p.period : "year"));
 view("company.loads", "company.view", async (u, p) => {
@@ -103,7 +103,7 @@ export function plainSummary(n: Row): Row {
 const memo = new Map<string, { at: number; out: Row }>();
 view("company.summary", "company.view", async (u) => {
   const n = await companyNumbers(u, "year"), key = `${n.sees_profit}`, hit = memo.get(key); if (hit && Date.now() - hit.at < 6e5) return hit.out;
-  const { months, breakdown, ...rest } = n, small = { ...rest, months, breakdown: Object.fromEntries(Object.entries(breakdown as Row).map(([k, v]) => [k, (v as Row[]).slice(0, 6)])), step_names: STAGE_LABEL };
+  const { months, breakdown, targets, ...rest } = n, small = { ...rest, months, breakdown: Object.fromEntries(Object.entries(breakdown as Row).map(([k, v]) => [k, (v as Row[]).slice(0, 6)])), step_names: STAGE_LABEL };
   const { out: got, stamp } = await agentWork<{ points: string[] }>({
     agent: "finance", task: "Wrote the company summary", user_id: u.id,
     ai: (comments) => answer("You are the finance agent. You write the morning summary for the head of a logistics company. Use only the figures given, never invent one. Money is in Indian rupees: write it as crore or lakh. Write 4 to 6 short points in plain, everyday English, one sentence each. Say what changed, what needs a decision, and where. Put the most important point first. If a figure is absent, do not mention it.", JSON.stringify(small) + (comments ? `\n\nThe QA agent sent back your earlier summary. Fix:\n${comments}` : ""), z.object({ points: z.array(z.string()) }), "low"),

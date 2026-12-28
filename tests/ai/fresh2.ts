@@ -1,0 +1,48 @@
+import { enq, not, P, T, type Sample } from "./kit";
+/** Forty awkward messages written after all tuning was finished, and scored once before anything was changed for them: 34 single messages here and 6 with several loads below.
+    FIRST */
+export const FRESH_2: Sample[] = [
+  enq(`yaar jldi btao, 16 tan mirchi guntur wali, vizag se colombo, sat ko gaadi lagegi`, T.GRN, 16, "tonne", P.VIZ, P.CMB, "2027-01-02"),
+  enq(`Hlo sir\n28 mt std maal\nMS wire rod\nRaipur - Kathmandu\nlagana h 6 jan ko\nrate do bhai`, T.STL, 28, "tonne", P.RAI, P.KTM, "2027-01-06"),
+  enq(`[27/12/26, 9:14 pm] Demo Trading: Need price\n[27/12/26, 9:15 pm] Demo Trading: 600 ctns ladies kurtis\n[27/12/26, 9:15 pm] Demo Trading: jaipur to jebel ali\n[27/12/26, 9:17 pm] Demo Trading: ready 11th jan`, T.TEX, 600, "carton", P.JAI, P.JEB, "2027-01-11"),
+  enq(`---------- Forwarded message ---------\nFrom: Demo Sales <sales@demo.example.com>\nDate: Sat, 26 Dec 2026\nSubject: Fwd: Fwd: movement\n\nPls see below and advise.\n\n>> We have 12 machines (CNC lathe), 54 MT total, ex Bengaluru\n>> to be delivered Dar es Salaam port\n>> readiness: 18 January 2027`, T.MAC, 12, "unit", P.BLR, P.DAR, "2027-01-18"),
+  enq(`FW: FW: RE: RFQ 88121\n\nHi Demo, our buyer reverted, volume is now 75 MT not 60. HDPE granules, Jamnagar side cargo but will hand over at Mundra. Discharge Lagos. Any vessel after 10 Jan.`, T.GEN, 75, "tonne", P.MUN, P.LAG, "2027-01-10"),
+  enq(`Commodity | Gross wt | Pkgs | POL | POD | Cargo readiness\nStainless steel utensils | 11.8 MT | 940 ctn | Chennai | Felixstowe | 14/01/2027`, T.GEN, 11.8, "tonne", P.CHE, P.FEL, "2027-01-14"),
+  enq(`Item: Drill pipes\nWt/pc: 0.29 MT\nPcs: 200\nTotal: 58 MT\nLoad port: Mumbai\nDisch port: Dammam\nCRD: 20 Jan 27`, T.STL, 58, "tonne", P.MUM, P.DAM, "2027-01-20"),
+  enq(`Could you hold space for 1.2 lakh pcs of ceramic mugs, 2 FCL 40', Ahmedabad to Houston, stuffing on 22nd Jan? Buyer pays destination charges.`, T.FCL, 2, "container", P.AHM, P.HOU, "2027-01-22"),
+  enq(`Good day, kindly let me have your most competitive for 220 heads of goats, live, Kandla to Jeddah, sailing any day post 15 January`, T.LIV, 220, "head", P.KAN, P.JED, "2027-01-15"),
+  enq(`35 tonnes minus 2 percent moisture maize, Indore > Kathmandu, trucks needed 4 Jan morning`, T.GRN, 35, "tonne", P.IND, P.KTM, "2027-01-04"),
+  enq(`rate for chandigarh-lucknow type route also but first this one pls: ludhiana to nagpur 9 ton hosiery goods 31 dec`, T.TEX, 9, "tonne", P.LUD, P.NAG, "2026-12-31"),
+  enq(`Vaccines 420 kg, 2-8C, Hyderabad to Addis Ababa by air. AWB cut 5pm on 3rd Jan so cargo at airport 2nd Jan.`, T.MED, 420, "kg", P.HYD, P.ADD, "2027-01-02"),
+  enq(`Tender ref 7/2026: transportation of 3,250 MT of iron ore fines from Paradip to Port Klang. Bid validity 30 days. Loading window opens 1 February 2027.`, T.ORE, 3250, "tonne", P.PAR, P.KLA, "2027-02-01"),
+  enq(`Bitumen drum wala, 180 kg x 400 drums, JNPT se Mombasa. 12 jan tak ready ho jayega. $ me rate dena`, T.FUEL, 400, "drum", P.MUM, P.MOM, "2027-01-12"),
+  enq(`need truck today evening!! 7 ton paint buckets pune to hyderabad`, T.CHM, 7, "tonne", P.PUN, P.HYD, "2026-12-28"),
+  enq(`We are shifting office from Bangalore to Singapore, around 35 cbm desks chairs and files. Packing also by you. Move date 25th Jan.`, T.HOU, 35, "cubic metre", P.BLR, P.SIN, "2027-01-25"),
+  enq(`2 nos 40 ton mobile cranes on own wheels / RORO, Chennai -> Durban, avail 16.01.2027. Target USD 21,000 lumpsum`, T.MAC, 2, "unit", P.CHE, P.DUR, "2027-01-16", { price: 21000 }),
+  enq(`Hi team, sample shipment 3 boxes 45 kg to Los Angeles from Delhi, dt pickup 30/12`, T.PAR, 45, "kg", P.DEL, P.LAX, "2026-12-30"),
+  enq(`Sir mera 14 ton lehsun Mandsaur me pada hai. Indore se uthega. Dhaka jana hai border tak ka bhi chalega. 8 tareekh.`, T.GRN, 14, "tonne", P.IND, P.DHA, "2027-01-08"),
+  enq(`Copper cathodes, 5 x 20', 125 MT, Tuticorin side but Chennai also ok, for Shanghai, earliest 9 Jan. insured by us.`, T.STL, 5, "container", P.CHE, P.SHA, "2027-01-09"),
+  not("partner_update", `Bhai gaadi ka clutch jal gaya, Kota ke aage khade hain, mechanic bulaya hai`),
+  not("partner_update", `MH 04 AB 1234 unloaded Nagpur 11.20 am, POD kal bhejta hu`),
+  not("partner_update", `Pre-alert: arrival notice issued, vessel berthing Mombasa 2 Jan 0600`),
+  not("partner_update", `BOE filed, duty paid, awaiting out of charge from customs`),
+  not("partner_update", `Temp showing -14 instead of -18 since morning, genset checked, still not dropping`),
+  not("vendor_reply", `Rate is too high yaar, thoda kam karo to final karte hain`),
+  not("vendor_reply", `Approved by our management, please proceed with the booking and send booking note`),
+  not("vendor_reply", `We'll pass this time, the client has gone with another forwarder`),
+  not("other", `Kindly confirm receipt of our NEFT of Rs 3,15,400 dated 24 Dec, UTR shared earlier`, { q: null }),
+  not("other", `Your statement shows invoice 2231 unpaid but we settled it on 12 Nov. Please correct.`, { q: null }),
+  not("other", `Sir credit note ka kya hua? 18,000 zyada charge kiya tha last bill mein`, { q: null }),
+  not("other", `Your parcel is held at the warehouse. Pay Rs 49 at this link to release it: http://demo.example.com/pay`, { q: null }),
+  not("other", `Hi dear, I am a crypto expert, turn 10,000 into 2,00,000 in 7 days. Join the group now`, { q: null }),
+  not("other", `Office closed on 1 January. Wishing you all a very happy new year!`),
+];
+/** Messages that ask for several separate loads. Each expected load: quantity, start, destination. */
+export const SEVERAL_2: { text: string; loads: [number, string, string][] }[] = [
+  { text: `Sir 3 rate chahiye\n12 ton namkeen Indore se Dhaka\n20 ton cement Raipur se Nagpur\n9 ton kapda Coimbatore se Chennai\nsab 7 jan ko ready`, loads: [[12, P.IND, P.DHA], [20, P.RAI, P.NAG], [9, P.COI, P.CHE]] },
+  { text: `Please quote separately:\nA) 5 x 40HC furniture, Mundra - Hamburg, 10 Jan\nB) 300 MT sugar, Kandla - Djibouti, 15 Jan`, loads: [[5, P.MUN, P.HAM], [300, P.KAN, P.DJI]] },
+  { text: `Hello, we need 26 MT frozen fish from Kochi to Singapore on 6 Jan. Also there is another enquiry: 18 MT cashew from Kochi to Rotterdam on 12 Jan. Send both rates.`, loads: [[26, P.KOC, P.SIN], [18, P.KOC, P.ROT]] },
+  { text: `Sr | Cargo | Qty | Route | Date\n1 | Marble slabs | 81 MT | Mundra to Antwerp | 9 Jan\n2 | Plywood | 40 MT | Kolkata to Chattogram | 11 Jan\n3 | Tyres | 22 MT | Chennai to Durban | 13 Jan`, loads: [[81, P.MUN, P.ANT], [40, P.KOL, P.CTG], [22, P.CHE, P.DUR]] },
+  { text: `Dear team,\n\nRequirement no. 1: Tractors 24 units, Pune to Tema, ready 14 Jan.\n\nRequirement no. 2: Tractor spares 6 MT, Pune to Lagos, ready 20 Jan.\n\nRegards`, loads: [[24, P.PUN, P.TEM], [6, P.PUN, P.LAG]] },
+  { text: `delhi to mundra 24 ton auto parts kal, mundra to delhi return 19 ton scrap parso`, loads: [[24, P.DEL, P.MUN], [19, P.MUN, P.DEL]] },
+];
