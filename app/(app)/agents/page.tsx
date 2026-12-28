@@ -1,0 +1,16 @@
+"use client";
+import { Bot, ShieldCheck } from "lucide-react";
+import { AGENT, ago, Badge, Empty, Loaded, Note, num, PageHead, Panel, Segments, Stat, Table, useQuery, useView, type Any } from "@/components/ui";
+
+const QA: Record<string, [string, "good" | "warn" | "bad"]> = { passed: ["Passed", "good"], corrected: ["Corrected, then passed", "warn"], held: ["Held back", "bad"] };
+export default function Agents() {
+  const [q, setQ] = useQuery(), agent = q.get("agent") ?? "", qa = q.get("qa") ?? "", view = useView("agents", { agent, qa }, 30);
+  return <><PageHead title="AI agents" sub="Each agent has one job. The QA agent checks everything they produce before a person or a vendor sees it." />
+    <Loaded view={view}>{(d: Any) => <>
+      {!d.connected && <Note tone="info">Claude is not connected yet. The agents are using their built-in methods, and the QA agent its built-in checks. Add a Claude key on the server to switch on full reading and reasoning.</Note>}
+      <div className="stats"><Stat label="Pieces of work this week" value={num(d.total.n)} /><Stat label="Passed first time" value={num(d.total.n - d.total.corrected - d.total.held)} /><Stat label="Sent back, then passed" value={num(d.total.corrected)} onClick={() => setQ({ qa: "corrected", agent: null })} /><Stat label="Held back" value={num(d.total.held)} detail="Never shown or sent" onClick={() => setQ({ qa: "held", agent: null })} /></div>
+      <div className="grid g3">{d.team.map((t: Any) => <button key={t.key} className="panel hoverable" style={{ textAlign: "left", padding: 16, borderColor: agent === t.key ? "var(--accent)" : undefined }} aria-pressed={agent === t.key} onClick={() => setQ({ agent: agent === t.key || t.key === "qa" ? null : t.key })}><div className="stack tight"><div className="row">{t.key === "qa" ? <ShieldCheck size={19} /> : <Bot size={19} />}<h3 className="grow">{t.name}</h3>{t.held > 0 && <Badge tone="bad">{t.held} held back</Badge>}</div><p className="muted small">{t.job}</p><p className="small">{t.n ? <>{num(t.n)} {t.key === "qa" ? "checked" : "done"} this week. Last {ago(t.last)}.</> : "Nothing this week."}</p></div></button>)}</div>
+      <Panel title={agent ? `Recent work: ${AGENT[agent]}` : "Recent work"} pad={false} actions={<Segments label="QA result" value={qa} onChange={(v) => setQ({ qa: v })} options={[{ key: "", label: "All" }, { key: "corrected", label: "Corrected" }, { key: "held", label: "Held back" }]} />}>
+        <Table rows={d.rows} cols={[{ key: "task", label: "Work", render: (r: Any) => r.task }, { key: "agent", label: "Agent", render: (r: Any) => AGENT[r.agent] }, { key: "qa", label: "QA agent", render: (r: Any) => <div className="stack tight"><Badge tone={QA[r.qa][1]}>{QA[r.qa][0]}</Badge>{r.notes.map((n: string, i: number) => <span key={i} className="small muted">{n}</span>)}</div> }, { key: "worker", label: "Worked on", render: (r: Any) => (r.worker === "Claude" ? "Claude" : "Built-in method") }, { key: "load_ref", label: "Load", render: (r: Any) => (r.load_id ? <a href={`/loads/${r.load_id}`}>{r.load_ref}</a> : "") }, { key: "created_at", label: "When", render: (r: Any) => ago(r.created_at) }]} empty={<Empty title="Nothing matches">Choose another agent or result.</Empty>} />
+      </Panel></>}</Loaded></>;
+}

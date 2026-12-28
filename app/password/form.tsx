@@ -1,0 +1,9 @@
+"use client";
+import { useState } from "react";
+export function ChangePassword({ home, must }: { home: string; must: boolean }) {
+  const [current, setCurrent] = useState(""), [next, setNext] = useState(""), [again, setAgain] = useState(""), [error, setError] = useState(""), [busy, setBusy] = useState(false);
+  return <main style={{ maxWidth: 440, margin: "8vh auto", padding: 16 }}><form className="panel" onSubmit={async (e) => { e.preventDefault(); if (next !== again) return setError("The two new passwords are not the same."); setBusy(true); const r = await fetch("/api/cmd/password.change", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ args: { current, next } }) }).catch(() => null), b = await r?.json().catch(() => ({})); if (r?.ok) location.href = `/${home}`; else { setError(b?.error ?? "That didn't work. Try again."); setBusy(false); } }}>
+    <header><h1 style={{ fontSize: 20 }}>{must ? "Choose your own password" : "Change password"}</h1></header><div className="body stack">{error && <div className="note bad" role="alert">{error}</div>}
+      <label className="field"><span className="label">Current password</span><input type="password" autoComplete="current-password" required value={current} onChange={(e) => setCurrent(e.target.value)} /></label><label className="field"><span className="label">New password</span><input type="password" autoComplete="new-password" required value={next} onChange={(e) => setNext(e.target.value)} /><span className="hint">At least 10 characters.</span></label><label className="field"><span className="label">New password again</span><input type="password" autoComplete="new-password" required value={again} onChange={(e) => setAgain(e.target.value)} /></label>
+      <div className="row"><button className="btn primary" disabled={busy}>Save password</button>{!must && <a className="btn quiet" href={`/${home}`}>Cancel</a>}</div></div></form></main>;
+}

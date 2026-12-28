@@ -32,7 +32,9 @@ export async function signIn(email: string, password: string, agent: string) {
 }
 /** Without a database the example data lives in memory, and a hosted site may run several copies. Signed tokens let every copy recognise the same person. */
 const inMemory = () => !(process.env.DATABASE_URL || process.env.POSTGRES_URL);
-const secret = process.env.SESSION_SECRET || randomBytes(32).toString("hex");
+// Kept on the process, because pages and API routes are separate bundles and must agree.
+const g = globalThis as unknown as { __lsSecret?: string };
+const secret = process.env.SESSION_SECRET || (g.__lsSecret ??= randomBytes(32).toString("hex"));
 const sign = (v: string) => createHmac("sha256", secret).update(v).digest("base64url");
 export async function startSession(userId: number, agent: string) {
   if (inMemory()) {
