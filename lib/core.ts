@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { query, tx, type Q, type Row } from "./db";
 import { PERMISSION_LABEL } from "./permissions";
+import { r2 } from "./work/formula";
+export { r2 };
 
 export interface User { id: number; name: string; email: string; branch_id: number | null; branch: string | null; personas: string[]; permissions: string[]; home: string; must_change_password: boolean }
 
@@ -69,12 +71,19 @@ export class Ctx {
     if (!l || !canSeeLoad(this.user, l)) throw new Problem("That load doesn't exist, or it belongs to another branch.", 404);
     return l;
   }
+  /** Fetch a message this person may see. Messages follow the same branch rule as the inbox. */
+  async message(id: number, lock = false): Promise<Row> {
+    const [m] = await this.q(`select * from messages where id=$1 and direction='in'${lock ? " for update" : ""}`, [id]);
+    if (!m || !canSeeMessage(this.user, m)) throw new Problem("That message doesn't exist, or it belongs to another branch.", 404);
+    return m;
+  }
   async setting<T>(key: string, fallback: T): Promise<T> {
     const [r] = await this.q("select value from settings where key=$1", [key]);
     return r ? (r.value as T) : fallback;
   }
 }
 export const canSeeLoad = (u: User, l: Row) => u.permissions.includes("load.view_all") || (u.permissions.includes("load.view") && (l.branch_id === u.branch_id || l.owner_id === u.id));
+export const canSeeMessage = (u: User, m: Row) => u.permissions.includes("load.view_all") || !m.branch_id || m.branch_id === u.branch_id || m.owner_id === u.id;
 /** SQL for "loads this person may see". `n` is the next free parameter number. */
 export function loadScope(u: User, alias: string, n: number): { sql: string; params: unknown[] } {
   if (u.permissions.includes("load.view_all")) return { sql: "true", params: [] };
@@ -92,20 +101,34 @@ export interface Command<S extends z.ZodType = z.ZodType, P = any> {
 }
 const commands = new Map<string, Command>();
 export function command<S extends z.ZodType, P = undefined>(def: Command<S, P>) {
-  if (commands.has(def.name)) throw new Error(`Duplicate command ${def.name}`);
+  if (commands.has(def.name) && process.env.NODE_ENV !== "development") throw new Error(`Duplicate command ${def.name}`);
   commands.set(def.name, def as any);
 }
 export const listCommands = () => [...commands.values()];
 
+/** What is wrong with a detail, in words a person can act on. Words written next to a field itself always win over these. */
+const plainError = (i: any): string => {
+  const min = i.minimum, max = i.maximum, one = (n: number) => `${n} ${n === 1 ? "character" : "characters"}`;
+  switch (i.code) {
+    case "invalid_type": return i.input == null || i.input === "" ? "This is missing." : i.expected === "number" || i.expected === "int" ? "Enter a number." : i.expected === "date" ? "Enter a date." : "This can't be used here.";
+    case "too_small": return i.origin === "string" ? (min <= 1 ? "This is missing." : `Use at least ${one(min)}.`) : i.origin === "array" ? `Choose at least ${min}.` : i.inclusive === false ? `Enter a number above ${min}.` : `Enter ${min} or more.`;
+    case "too_big": return i.origin === "string" ? `Use at most ${one(max)}.` : i.origin === "array" ? `Use at most ${max}.` : `Enter ${max} or less.`;
+    case "invalid_value": return i.input == null || i.input === "" ? "Choose one." : `Choose one of: ${(i.values ?? []).join(", ")}.`;
+    case "invalid_format": return i.format === "email" ? "Use a full email address." : i.format === "datetime" || i.format === "date" ? "Enter a date." : "This is not written the right way.";
+    default: return "This can't be used here.";
+  }
+};
 function plainIssue(e: z.ZodError) {
   const i = e.issues[0];
   const field = i.path.filter((p) => typeof p === "string").at(-1);
   const label = field ? String(field).replace(/_id$/, "").replaceAll("_", " ") : "";
-  return label ? `Check "${label}": ${i.message}` : i.message;
+  // People choose a vendor or a load from a list. They never see its number.
+  const message = /(^|_)ids?$/.test(String(field ?? "")) && i.message.startsWith("Enter ") ? "Choose one." : i.message;
+  return label ? `Check "${label}": ${message}` : message;
 }
 
 /** Check details without saving anything, for the import preview. */
-export function check(name: string, raw: unknown) { const p = commands.get(name)!.schema.safeParse(raw); if (!p.success) throw new Problem(plainIssue(p.error), 422); }
+export function check(name: string, raw: unknown) { const p = commands.get(name)!.schema.safeParse(raw, { error: plainError }); if (!p.success) throw new Problem(plainIssue(p.error), 422); }
 export async function execute(name: string, raw: unknown, user: User, reason = "", approved: string[] = []): Promise<Row> {
   const cmd = commands.get(name);
   if (!cmd) throw new Problem("That action doesn't exist.", 404);
@@ -114,7 +137,7 @@ export async function execute(name: string, raw: unknown, user: User, reason = "
     const any = Array.isArray(cmd.permission) ? cmd.permission : [cmd.permission];
     if (!any.some((p) => user.permissions.includes(p))) throw new Problem(`You don't have permission to do this. It needs "${PERMISSION_LABEL[any[0]] ?? any[0]}".`, 403);
   }
-  const parsed = cmd.schema.safeParse(raw ?? {});
+  const parsed = cmd.schema.safeParse(raw ?? {}, { error: plainError });
   if (!parsed.success) throw new Problem(plainIssue(parsed.error), 422);
   const args = parsed.data;
   const prepared = cmd.prepare ? await cmd.prepare(args, user) : undefined;
@@ -130,9 +153,12 @@ export async function execute(name: string, raw: unknown, user: User, reason = "
     } catch (e: any) {
       if (e instanceof ApprovalNeeded) {
         const b = e.breaches;
+        // Asking twice for the same thing keeps one request, so nobody approves it twice.
+        const [asked] = await query("select id from approvals where status='waiting' and requested_by=$1 and command=$2 and args=$3::jsonb and approved_rules=$4::jsonb", [user.id, name, JSON.stringify(args), JSON.stringify(approved)]);
+        if (asked) return { ok: true, approval: asked.id, message: "This is already waiting for approval." };
         const [row] = await query(
           `insert into approvals(rule_key, command, args, approved_rules, title, detail, reason, load_id, requested_by, needs_permission) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id`,
-          [b[0].key, name, JSON.stringify(args), JSON.stringify(approved), `${cmd.title}: ${b.map((x) => x.name.toLowerCase()).join(", ")}`, b.map((x) => x.detail).join(" "), reason, e.loadId, user.id, b[0].override]);
+          [b.map((x) => x.key).join(","), name, JSON.stringify(args), JSON.stringify(approved), `${cmd.title}: ${b.map((x) => x.name.toLowerCase()).join(", ")}`, b.map((x) => x.detail).join(" "), reason, e.loadId, user.id, b[0].override]);
         await query("insert into history(user_id, actor, action, entity, entity_id, load_id, summary, reason) values ($1,$2,'approval.asked','approval',$3,$4,$5,$6)",
           [user.id, user.name, row.id, e.loadId, `Asked for approval: ${b.map((x) => x.detail).join(" ")}`, reason]);
         return { ok: true, approval: row.id, message: `Sent for approval to someone who can "${(PERMISSION_LABEL[b[0].override] ?? b[0].override).toLowerCase()}".` };
@@ -141,6 +167,8 @@ export async function execute(name: string, raw: unknown, user: User, reason = "
       if ((e?.code === "40P01" || e?.code === "40001") && attempt < 3) { await new Promise((r) => setTimeout(r, 40 * (attempt + 1) + Math.random() * 60)); continue; }
       if (e?.code === "23505") throw new Problem(duplicateMessage(e.constraint ?? ""), 409);
       if (e?.code === "23503") throw new Problem("This refers to something that no longer exists, or that is still in use.", 409);
+      // The database could not take a value: a number too large for its column, or a character that can't be stored.
+      if (["22001", "22003", "22007", "22008", "22021", "22P02", "22P05", "23514"].includes(e?.code)) throw new Problem("One of the values is too large or can't be saved. Check the numbers and dates.", 422);
       throw e;
     }
   }
@@ -158,6 +186,7 @@ export function view(name: string, permission: string | string[] | null, run: (u
 export async function read(name: string, user: User, params: Record<string, string>) {
   const v = queries.get(name);
   if (!v) throw new Problem("That page doesn't exist.", 404);
+  if (user.must_change_password) throw new Problem("Choose a new password first.", 403, { mustChange: true });
   if (v.permission) {
     const any = Array.isArray(v.permission) ? v.permission : [v.permission];
     if (!any.some((p) => user.permissions.includes(p))) throw new Problem("You don't have permission to see this.", 403);
@@ -166,9 +195,12 @@ export async function read(name: string, user: User, params: Record<string, stri
 }
 export const listViews = () => [...queries.entries()].map(([name, v]) => ({ name, permission: v.permission }));
 
-export const id = z.coerce.number().int().positive();
-export const optId = z.preprocess((v) => (v === "" || v === undefined ? null : v), z.coerce.number().int().positive().nullable());
-export const money = z.coerce.number().finite().min(0).max(1e12);
+const whole = z.coerce.number().int().positive().max(2147483647);
+export const id = whole;
+export const optId = z.preprocess((v) => (v === "" || v === undefined ? null : v), whole.nullable());
+export const money = z.coerce.number().finite().min(0).max(1e12).transform(r2);
+/** A measured amount. Blank and zero both mean "not known yet". */
+export const measured = z.preprocess((v) => (v === "" || v === undefined || Number(v) === 0 ? null : v), z.coerce.number().finite().positive("Enter a number above zero.").max(1e9).nullable());
 export const optNum = z.preprocess((v) => (v === "" || v === undefined ? null : v), z.coerce.number().finite().min(0).max(1e12).nullable());
 export const text = (max = 300) => z.string().trim().max(max);
 export const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use a date.").refine((v) => { const d = new Date(v + "T00:00:00Z"); return !isNaN(+d) && d.toISOString().startsWith(v) && +v.slice(0, 4) >= 2000 && +v.slice(0, 4) <= 2100; }, "That date doesn't exist.");
@@ -176,10 +208,10 @@ export const optDay = z.preprocess((v) => (v === "" || v === undefined ? null : 
 export const when = z.preprocess((v) => (v === "" || v === undefined ? null : v), z.coerce.date().nullable());
 export const MODES = ["road", "rail", "sea", "air", "pipeline"] as const;
 export const SYSTEM: User = { id: 0, name: "LogiSense", email: "", branch_id: null, branch: null, personas: [], permissions: ["load.view_all"], home: "", must_change_password: false };
-/** Money kept to paise. */
-export const r2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 /** Today in India unless COMPANY_TZ says otherwise. */
 export const TZ = process.env.COMPANY_TZ || "Asia/Kolkata";
 export const today = (offset = 0) => new Intl.DateTimeFormat("en-CA", { timeZone: TZ }).format(new Date(Date.now() + offset * 864e5));
-export const inr = (n: number) => "₹" + new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 }).format(n);
-export const cash = (n: number, cur: string) => cur === "INR" ? inr(n) : `${cur} ${new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 }).format(n)}`;
+/** Paise and cents are shown when there are any, so a message never states a different amount from the record. */
+const places = (n: number) => { const d = Number.isInteger(r2(n)) ? 0 : 2; return { minimumFractionDigits: d, maximumFractionDigits: d }; };
+export const inr = (n: number) => "₹" + new Intl.NumberFormat("en-IN", places(n)).format(n);
+export const cash = (n: number, cur: string) => cur === "INR" ? inr(n) : `${cur} ${new Intl.NumberFormat("en-US", places(n)).format(n)}`;

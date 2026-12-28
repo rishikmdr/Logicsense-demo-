@@ -1,0 +1,65 @@
+# Start:  docker compose up -d --build      then open http://localhost:3000
+# Stop:   docker compose down               the data stays; add -v only to delete everything
+name: logisense
+
+services:
+  app:
+    build: .
+    image: logisense
+    init: true
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    # Settings come from .env when there is one. Nothing is required.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PORT: "3000"
+      HOSTNAME: 0.0.0.0
+    # Only this computer can open it. Use LOGISENSE_PORT in .env if 3000 is taken.
+    ports:
+      - "127.0.0.1:${LOGISENSE_PORT:-3000}:3000"
+    volumes:
+      - keys:/keys:ro
+    networks: [web, data]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: &logs
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
+
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    entrypoint: ["sh", "/start.sh"]
+    environment:
+      POSTGRES_USER: logisense
+      POSTGRES_DB: logisense
+      POSTGRES_PASSWORD_FILE: /keys/database
+      PGDATA: /var/lib/postgresql/data
+    volumes:
+      - data:/var/lib/postgresql/data
+      - keys:/keys
+      - ./scripts/docker-database.sh:/start.sh:ro
+    # No ports: the database can be reached only by the app.
+    networks: [data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "logisense", "-d", "logisense"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+      start_period: 60s
+    stop_grace_period: 30s
+    shm_size: 128mb
+    logging: *logs
+
+volumes:
+  data:
+  keys:
+
+networks:
+  web:
+  data:
+    internal: true

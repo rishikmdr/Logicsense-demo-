@@ -8,7 +8,6 @@ import { convert } from "../words";
 import { num, seesProfit } from "./work";
 
 const START = Number(process.env.YEAR_START_MONTH ?? 4); // The financial year starts in April in India.
-const localDay = (d: Date | string) => new Intl.DateTimeFormat("en-CA", { timeZone: TZ }).format(new Date(d));
 export const fy = (day: string) => { const y = +day.slice(0, 4), m = +day.slice(5, 7), start = m >= START ? y : y - 1; return { year: start, quarter: Math.floor(((m - START + 12) % 12) / 3) + 1 }; };
 export const fyLabel = (y: number) => (START === 1 ? `${y}` : `${y}-${String((y + 1) % 100).padStart(2, "0")}`);
 const ymd = (y: number, m: number, d = 1) => new Date(Date.UTC(y, m - 1, d)).toISOString().slice(0, 10);
@@ -19,44 +18,74 @@ function span(kind: "month" | "quarter" | "year", t: string) {
   const shift = (d: string) => { const y = +d.slice(0, 4), m = +d.slice(5, 7) - back, last = new Date(Date.UTC(y, m, 0)).getUTCDate(); return ymd(y, m, Math.min(+d.slice(8), last)); };
   return { from, to: t, prevFrom: shift(from), prevTo: shift(t) };
 }
-async function sales(): Promise<Row[]> {
-  const rows = await query(`select l.id, l.ref, l.title, l.delivered_at, l.vendor_id, l.branch_id, l.client_id, l.cargo_type_id, l.origin_id, l.dest_id, m.revenue, m.cost, coalesce(c.name,'Not set') cargo, coalesce(o.name,'?')||' to '||coalesce(d.name,'?') route, coalesce(b.name,'No branch') branch, coalesce(cl.name,'Not given') client, coalesce(v.name,'Not set') vendor
-    from loads l join load_money m on m.load_id=l.id left join cargo_types c on c.id=l.cargo_type_id left join locations o on o.id=l.origin_id left join locations d on d.id=l.dest_id left join branches b on b.id=l.branch_id left join clients cl on cl.id=l.client_id left join vendors v on v.id=l.vendor_id where l.delivered_at is not null and l.stage in ('delivered','invoiced','closed') and l.delivered_at>now()-interval '38 months'`);
-  for (const r of rows) { r.day = localDay(r.delivered_at); r.profit = r2(r.revenue - r.cost); } return rows;
+/** Delivered loads with their money. The database adds them up, so the page stays quick with years of loads. */
+const SOLD = `loads l join load_money m on m.load_id=l.id cross join lateral (select (l.delivered_at at time zone '${TZ}')::date::text as day) t`, DONE = "l.stage in ('delivered','invoiced','closed') and l.delivered_at>now()-interval '38 months'";
+/** Money and number of loads for each day, for each kind of cargo, route, branch, client and vendor. The groups other than days count only from `from`. The page looks back nine quarters at most, so 28 months is enough. */
+async function sales(from: string): Promise<{ days: Row[]; groups: Record<string, Row[]> }> {
+  const by: Record<string, [string, string]> = { cargo: ["coalesce(c.name,'Not set')", "min(s.cargo_type_id)::text"], route: ["coalesce(o.name,'?')||' to '||coalesce(d.name,'?')", "min(coalesce(s.origin_id::text,'null')||'-'||coalesce(s.dest_id::text,'null'))"], branch: ["coalesce(b.name,'No branch')", "min(s.branch_id)::text"], client: ["coalesce(cl.name,'Not given')", "min(s.client_id)::text"], vendor: ["coalesce(v.name,'Not set')", "min(s.vendor_id)::text"] };
+  const sums = "sum(revenue) revenue, sum(cost) cost, count(*) loads", joins = "left join cargo_types c on c.id=s.cargo_type_id left join locations o on o.id=s.origin_id left join locations d on d.id=s.dest_id left join branches b on b.id=s.branch_id left join clients cl on cl.id=s.client_id left join vendors v on v.id=s.vendor_id", rows = await query(`with s as materialized (select l.cargo_type_id, l.origin_id, l.dest_id, l.branch_id, l.client_id, l.vendor_id, t.day, m.revenue, m.cost from ${SOLD} where ${DONE} and l.delivered_at>now()-interval '28 months')
+    select 'day' kind, day name, null key, ${sums} from s group by day ${Object.entries(by).map(([k, [name, key]]) => `union all select '${k}', ${name}, ${key}, ${sums} from s ${joins} where s.day>=$1 and s.day<=$2 group by 2`).join(" ")}`, [from, today()]);
+  const groups: Record<string, Row[]> = Object.fromEntries(Object.keys(by).map((k) => [k, []])), days: Row[] = []; for (const r of rows) (r.kind === "day" ? days : groups[r.kind]).push(r); return { days, groups };
 }
-const total = (rows: Row[]) => { const revenue = r2(rows.reduce((s, r) => s + r.revenue, 0)), cost = r2(rows.reduce((s, r) => s + r.cost, 0)); return { revenue, cost, profit: r2(revenue - cost), margin: revenue ? r2(((revenue - cost) / revenue) * 100) : 0, loads: rows.length }; };
+const total = (rows: Row[]) => { const revenue = r2(rows.reduce((s, r) => s + r.revenue, 0)), cost = r2(rows.reduce((s, r) => s + r.cost, 0)); return { revenue, cost, profit: r2(revenue - cost), margin: revenue ? r2(((revenue - cost) / revenue) * 100) : 0, loads: rows.reduce((s, r) => s + r.loads, 0) as number }; };
 const hide = <T extends Row>(o: T, show: boolean): T => { if (!show) { delete (o as Row).cost; delete (o as Row).profit; delete (o as Row).margin; } return o; };
-export async function companyNumbers(u: User, period: "month" | "quarter" | "year" = "year"): Promise<Row> {
-  const t = today(), all = await sales(), show = seesProfit(u), between = (a: string, b: string) => all.filter((r) => r.day >= a && r.day <= b), now = fy(t);
-  const periods = Object.fromEntries((["month", "quarter", "year"] as const).map((k) => { const s = span(k, t); return [k, { ...hide(total(between(s.from, s.to)), show), from: s.from, prev: hide(total(between(s.prevFrom, s.prevTo)), show) }]; }));
-  const targets = await query("select * from targets"), quarters: Row[] = [];
-  for (let i = 8; i >= 0; i--) { let q = now.quarter - i, y = now.year; while (q < 1) { q += 4; y--; } const a = quarterStart(y, q), b = new Date(+new Date(quarterStart(q === 4 ? y + 1 : y, q === 4 ? 1 : q + 1)) - 864e5).toISOString().slice(0, 10), g = targets.find((x) => x.year === y && x.quarter === q), sum = total(between(a, b)); if (!sum.loads && !quarters.length) continue; quarters.push({ year: y, quarter: q, label: `Q${q} ${fyLabel(y)}`, from: a, to: b, current: i === 0, ...hide(sum, show), target_revenue: g?.revenue ?? null, ...(show ? { target_margin: g?.margin_pct ?? null } : {}) }); }
-  const months: Row[] = []; for (let i = 12; i >= 0; i--) { const a = ymd(+t.slice(0, 4), +t.slice(5, 7) - i), b = new Date(+new Date(ymd(+a.slice(0, 4), +a.slice(5, 7) + 1)) - 864e5).toISOString().slice(0, 10); months.push({ month: a, ...hide(total(between(a, b)), show) }); }
-  const cur = between(span(period, t).from, t), by = (k: string, key: string) => { const m = new Map<string, Row[]>(); for (const r of cur) m.set(r[k], [...(m.get(r[k]) ?? []), r]); return [...m].map(([name, rs]) => ({ name, key: key === "route" ? `${rs[0].origin_id}-${rs[0].dest_id}` : rs[0][key] ?? 0, ...hide(total(rs), show) })).sort((a, b) => b.revenue - a.revenue).slice(0, 12); };
-  const [[owed], steps, demand, [ahead], [saved], [won], wonBefore] = await Promise.all([
+/** An open load needs attention when it is past its date, has a serious alert, or is arriving late. $1 is today. */
+const LATE = "((l.deliver_by<$1 and l.stage in ('enquiry','quoted','booked','planned','moving')) or exists (select 1 from alerts a where a.load_id=l.id and a.status<>'resolved' and a.severity in ('serious','critical') and a.area<>'money') or (l.stage='moving' and exists (select 1 from legs g where g.load_id=l.id and g.status in ('moving','held') and g.eta>g.planned_end+interval '12 hours')))";
+/** Real demand and what vendors asked for, in tonnes, one row for each load that came in since a day. */
+async function demandRows(from: string, only = "true"): Promise<Row[]> {
+  const rows = await query(`select l.id, l.ref, l.title, l.stage, l.qty_confirmed, l.qty_max, l.unit, l.weight_t, (select jsonb_agg(jsonb_build_object('q',e.quantity,'u',e.unit,'w',e.weight_t,'v',e.vendor_id)) from enquiries e where e.load_id=l.id) es from loads l where l.parent_id is null and not (l.stage='cancelled' and l.lost_reason like 'Joined to %') and l.created_at>=$1::date and (${only}) order by l.id desc`, [from]);
+  return rows.map((l) => {
+    const es = (l.es ?? []) as Row[], base = l.qty_confirmed ?? l.qty_max, w = l.weight_t ?? (base != null ? convert(base, l.unit, "tonne") : null);
+    return { id: l.id, ref: l.ref, title: l.title, stage: l.stage, enquiries: es.length, vendors: new Set(es.map((e) => e.v)).size, real_t: w, asked_t: w == null ? null : es.reduce((s, e) => s + (e.w ?? (e.q != null ? convert(e.q, e.u, "tonne") ?? (base ? (w * e.q) / base : w) : w)), 0) };
+  });
+}
+/** The totals of demandRows. Loads with every weight known, nearly all of them, are added up by the database; only the rest need converting here. */
+async function demandTotals(from: string): Promise<Row> {
+  const plain = "l.weight_t is not null and not exists (select 1 from enquiries e where e.load_id=l.id and e.weight_t is null)";
+  const [[a], rest] = await Promise.all([query(`select count(*) loads, coalesce(sum(e.n),0) enquiries, count(*) filter (where e.vendors>1) several, coalesce(sum(l.weight_t),0) real_t, coalesce(sum(e.w),0) asked_t from loads l cross join lateral (select count(*) n, count(distinct vendor_id)+(case when bool_or(vendor_id is null) then 1 else 0 end) vendors, sum(weight_t) w from enquiries where load_id=l.id) e where l.parent_id is null and not (l.stage='cancelled' and l.lost_reason like 'Joined to %') and l.created_at>=$1::date and ${plain}`, [from]), demandRows(from, `not (${plain})`)]);
+  for (const l of rest) { a.loads++; a.enquiries += l.enquiries; if (l.vendors > 1) a.several++; if (l.real_t != null) { a.real_t += l.real_t; a.asked_t += l.asked_t; } }
+  return { enquiries: a.enquiries, loads: a.loads, several: a.several, asked_t: Math.round(a.asked_t), real_t: Math.round(a.real_t) };
+}
+/** The figures beside sales. Asked for at the same time, so nobody waits for one after the other. */
+const besideSales = (t: string, period: "month" | "quarter" | "year") => Promise.all([
     query("select coalesce(sum(total-paid),0) total, coalesce(sum(total-paid) filter (where due_on<$1),0) overdue, coalesce(sum(total-paid) filter (where due_on<$1 and due_on>=$1::date-30),0) b1, coalesce(sum(total-paid) filter (where due_on<$1::date-30 and due_on>=$1::date-60),0) b2, coalesce(sum(total-paid) filter (where due_on<$1::date-60),0) b3 from invoices where status='open'", [t]),
-    query("select l.stage, count(*) n, count(*) filter (where (l.deliver_by<$1 and l.stage in ('enquiry','quoted','booked','planned','moving')) or exists (select 1 from alerts a where a.load_id=l.id and a.status<>'resolved' and a.severity in ('serious','critical') and a.area<>'money') or (l.stage='moving' and exists (select 1 from legs g where g.load_id=l.id and g.status in ('moving','held') and g.eta>g.planned_end+interval '12 hours'))) late, coalesce(sum(l.price),0) value from loads l where l.parent_id is null and l.stage not in ('closed','lost','cancelled') group by 1", [t]),
-    query("select l.id, l.qty_confirmed, l.qty_max, l.unit, l.weight_t, (select jsonb_agg(jsonb_build_object('q',e.quantity,'u',e.unit,'w',e.weight_t,'v',e.vendor_id)) from enquiries e where e.load_id=l.id) es from loads l where l.parent_id is null and not (l.stage='cancelled' and l.lost_reason like 'Joined to %') and l.created_at>=$1::date", [span(period, t).from]),
+    query(`select l.stage, count(*) n, count(*) filter (where ${LATE}) late, coalesce(sum(l.price),0) value from loads l where l.parent_id is null and l.stage not in ('closed','lost','cancelled') group by 1`, [t]),
+    demandTotals(span(period, t).from),
     query("select coalesce(sum(price),0) value, count(*) n from loads where parent_id is null and stage in ('booked','planned','moving')"),
     query("select coalesce(sum(a.saving_inr),0) s, count(*) n from allocations a where a.status='approved' and a.created_at>=$1::date", [span(period, t).from]),
     query("select count(*) filter (where stage not in ('enquiry','quoted','lost','cancelled')) won, count(*) filter (where stage='lost') lost from loads where parent_id is null and created_at>=$1::date", [span(period, t).from]),
     query("select count(*) filter (where stage not in ('enquiry','quoted','lost','cancelled')) won, count(*) filter (where stage='lost') lost from loads where parent_id is null and created_at>=$1::date and created_at<$2::date+1", [span(period, t).prevFrom, span(period, t).prevTo])]);
-  // Demand in tonnes. Loads measured another way count through their weight, when it is known.
-  let asked = 0, real = 0, enquiries = 0, several = 0;
-  for (const l of demand) {
-    const es = (l.es ?? []) as Row[], base = l.qty_confirmed ?? l.qty_max; enquiries += es.length; if (new Set(es.map((e) => e.v)).size > 1) several++;
-    const w = l.weight_t ?? (base != null ? convert(base, l.unit, "tonne") : null); if (w == null) continue; real += w;
-    for (const e of es) asked += e.w ?? (e.q != null ? convert(e.q, e.u, "tonne") ?? (base ? (w * e.q) / base : w) : w);
-  }
-  const breakdown: Row = { cargo: by("cargo", "cargo_type_id"), route: by("route", "route"), branch: by("branch", "branch_id"), client: by("client", "client_id"), vendor: by("vendor", "vendor_id") };
-  return { today: t, period, year_label: fyLabel(now.year), quarter: now.quarter, sees_profit: show, periods, quarters, months, breakdown, owed, steps, demand: { enquiries, loads: demand.length, several, asked_t: Math.round(asked), real_t: Math.round(real) }, ahead, ...(show ? { saved } : {}), win: { ...won, rate: won.won + won.lost ? Math.round((won.won / (won.won + won.lost)) * 100) : null, before: wonBefore[0].won + wonBefore[0].lost ? Math.round((wonBefore[0].won / (wonBefore[0].won + wonBefore[0].lost)) * 100) : null } };
+export async function companyNumbers(u: User, period: "month" | "quarter" | "year" = "year"): Promise<Row> {
+  const t = today(), [{ days, groups }, [[owed], steps, demand, [ahead], [saved], [won], wonBefore]] = await Promise.all([sales(span(period, t).from), besideSales(t, period)]), show = seesProfit(u), between = (a: string, b: string) => days.filter((r) => r.name >= a && r.name <= b), now = fy(t);
+  const periods = Object.fromEntries((["month", "quarter", "year"] as const).map((k) => { const s = span(k, t); return [k, { ...hide(total(between(s.from, s.to)), show), from: s.from, to: s.to, prev: { ...hide(total(between(s.prevFrom, s.prevTo)), show), from: s.prevFrom, to: s.prevTo } }]; }));
+  const targets = await query("select * from targets"), quarters: Row[] = [];
+  for (let i = 8; i >= 0; i--) { let q = now.quarter - i, y = now.year; while (q < 1) { q += 4; y--; } const a = quarterStart(y, q), b = new Date(+new Date(quarterStart(q === 4 ? y + 1 : y, q === 4 ? 1 : q + 1)) - 864e5).toISOString().slice(0, 10), g = targets.find((x) => x.year === y && x.quarter === q), sum = total(between(a, b)); if (!sum.loads && !quarters.length) continue; quarters.push({ year: y, quarter: q, label: `Q${q} ${fyLabel(y)}`, from: a, to: b, current: i === 0, ...hide(sum, show), target_revenue: g?.revenue ?? null, ...(show ? { target_margin: g?.margin_pct ?? null } : {}) }); }
+  const months: Row[] = []; for (let i = 12; i >= 0; i--) { const a = ymd(+t.slice(0, 4), +t.slice(5, 7) - i), b = new Date(+new Date(ymd(+a.slice(0, 4), +a.slice(5, 7) + 1)) - 864e5).toISOString().slice(0, 10); months.push({ month: a, ...hide(total(between(a, b)), show) }); }
+  const breakdown: Row = Object.fromEntries(Object.entries(groups).map(([k, rows]) => [k, rows.map((r) => ({ name: r.name, key: k === "route" ? r.key : Number(r.key ?? 0), ...hide(total([r]), show) })).sort((a, b) => b.revenue - a.revenue).slice(0, 300)]));
+  return { today: t, period, year_label: fyLabel(now.year), quarter: now.quarter, sees_profit: show, periods, quarters, months, breakdown, owed, steps, demand, ahead, ...(show ? { saved } : {}), win: { ...won, rate: won.won + won.lost ? Math.round((won.won / (won.won + won.lost)) * 100) : null, before: wonBefore[0].won + wonBefore[0].lost ? Math.round((wonBefore[0].won / (wonBefore[0].won + wonBefore[0].lost)) * 100) : null } };
 }
 view("company", "company.view", async (u, p) => companyNumbers(u, p.period === "month" || p.period === "quarter" ? p.period : "year"));
 view("company.loads", "company.view", async (u, p) => {
-  const t = today(), all = await sales(), show = seesProfit(u), kind = p.period === "month" || p.period === "quarter" ? p.period : "year", a = p.from || span(kind, t).from, b = p.to || t;
+  const t = today(), show = seesProfit(u), kind = p.period === "month" || p.period === "quarter" ? p.period : "year", a = p.from || span(kind, t).from, b = p.to || t;
   const field: Record<string, string> = { cargo: "cargo_type_id", branch: "branch_id", client: "client_id", vendor: "vendor_id" }; if (p.by && p.by !== "route" && !field[p.by]) throw new Problem("Unknown grouping.");
-  const rows = all.filter((r) => r.day >= a && r.day <= b && (!p.by || (p.by === "route" ? `${r.origin_id}-${r.dest_id}` === p.key : String(r[field[p.by]] ?? 0) === p.key))).sort((x, y) => (y.day < x.day ? -1 : 1));
-  return { total: hide(total(rows), show), rows: rows.slice(0, num(p.limit, 200, 1000)).map((r) => hide({ id: r.id, ref: r.ref, title: r.title, day: r.day, vendor: r.vendor, client: r.client, branch: r.branch, revenue: r.revenue, cost: r.cost, profit: r.profit, margin: r.revenue ? r2((r.profit / r.revenue) * 100) : 0 }, show)) };
+  const limit = num(p.limit, 200, 1000), key = !p.by ? "$3::text is null" : p.by === "route" ? "coalesce(l.origin_id::text,'null')||'-'||coalesce(l.dest_id::text,'null')=$3" : `coalesce(l.${field[p.by]},0)::text=$3`;
+  const rows = await query(`with s as materialized (select l.id, l.ref, l.title, t.day, m.revenue, m.cost, l.vendor_id, l.client_id, l.branch_id from ${SOLD} where ${DONE} and t.day>=$1 and t.day<=$2 and ${key})
+    select s.id, s.ref, s.title, s.day, s.revenue, s.cost, coalesce(v.name,'Not set') vendor, coalesce(cl.name,'Not given') client, coalesce(b.name,'No branch') branch, a.* from (select * from s order by day desc, id desc limit $4) s cross join (select sum(revenue) all_revenue, sum(cost) all_cost, count(*) all_loads from s) a left join branches b on b.id=s.branch_id left join clients cl on cl.id=s.client_id left join vendors v on v.id=s.vendor_id order by s.day desc, s.id desc`, [a, b, p.by ? p.key ?? "" : null, Math.max(1, limit)]);
+  return { total: hide(total(rows.slice(0, 1).map((r) => ({ revenue: r.all_revenue, cost: r.all_cost, loads: r.all_loads }))), show), rows: rows.slice(0, limit).map((r) => { const profit = r2(r.revenue - r.cost); return hide({ id: r.id, ref: r.ref, title: r.title, day: r.day, vendor: r.vendor, client: r.client, branch: r.branch, revenue: r.revenue, cost: r.cost, profit, margin: r.revenue ? r2((profit / r.revenue) * 100) : 0 }, show); }) };
+});
+/** The loads behind the other figures on the company page. Each question is asked the same way as the figure itself. */
+view("company.behind", "company.view", async (u, p) => {
+  const t = today(), kind = p.period === "month" || p.period === "quarter" ? p.period : "year", s = span(kind, t), before = p.before === "1", from = before ? s.prevFrom : s.from, to = before ? s.prevTo : t, show = seesProfit(u);
+  if (p.what === "demand") { const rows = (await demandRows(from)).filter((r) => !p.several || r.vendors > 1); return { what: p.what, period: kind, from, to, rows }; }
+  if (p.what === "saved" && !show) throw new Problem("You don't have permission to see this.", 403);
+  const cols = "l.id, l.ref, l.title, l.stage, l.price, l.deliver_by, l.lost_reason, v.name vendor, b.name branch", joins = "left join vendors v on v.id=l.vendor_id left join branches b on b.id=l.branch_id", top = "l.parent_id is null and ";
+  const why = `case when l.stage='moving' and exists (select 1 from legs g where g.load_id=l.id and g.status in ('moving','held') and g.eta>g.planned_end+interval '12 hours') then 'Arriving late' when l.deliver_by<$1 then 'Past its delivery date' end late_why, (select a.title from alerts a where a.load_id=l.id and a.status<>'resolved' and a.severity in ('serious','critical') and a.area<>'money' order by (a.severity='critical') desc, a.id desc limit 1) alert`;
+  const stages = Object.keys(STAGE_LABEL).filter((x) => !["closed", "lost", "cancelled"].includes(x)), run = async (sql: string, v: unknown[]) => ({ what: p.what, period: kind, from, to, rows: await query(sql, v) });
+  if (p.what === "step" || p.what === "attention") { if (p.stage && !stages.includes(p.stage)) throw new Problem("There is no such step."); return run(`select ${cols}, ${why} from loads l ${joins} where ${top}l.stage=any($2) and ($1::date is not null) ${p.what === "attention" ? `and ${LATE}` : ""} order by l.deliver_by nulls last, l.id`, [t, p.stage ? [p.stage] : stages]); }
+  if (p.what === "ahead") return run(`select ${cols} from loads l ${joins} where ${top}l.stage in ('booked','planned','moving') order by l.price desc nulls last, l.id`, []);
+  if (p.what === "won" || p.what === "lost") return run(`select ${cols} from loads l ${joins} where ${top}${p.what === "lost" ? "l.stage='lost'" : "l.stage not in ('enquiry','quoted','lost','cancelled')"} and l.created_at>=$1::date and l.created_at<$2::date+1 order by l.id desc`, [from, to]);
+  if (p.what === "saved") return run(`select ${cols}, a.id space_id, a.saving_inr, a.weight_t, y.name voyage from allocations a join loads l on l.id=a.load_id join voyages y on y.id=a.voyage_id ${joins} where a.status='approved' and a.created_at>=$1::date order by a.saving_inr desc nulls last, a.id`, [from]);
+  throw new Problem("There is no such list.");
 });
 
 const cr = (n: number) => (Math.abs(n) >= 1e7 ? `₹${(n / 1e7).toFixed(2)} crore` : Math.abs(n) >= 1e5 ? `₹${(n / 1e5).toFixed(1)} lakh` : `₹${Math.round(n).toLocaleString("en-IN")}`);

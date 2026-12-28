@@ -1,11 +1,11 @@
-import { ruleWork } from "../ai/team";
+import { checkedList, priceChecks, ruleWork } from "../ai/team";
 import { z } from "zod";
-import { cash, command, Ctx, id, inr, money, optNum, Problem, r2, text, today } from "../core";
+import { cash, command, Ctx, id, inr, money, optDay, optNum, Problem, r2, text, today } from "../core";
 import type { Q, Row } from "../db";
 import { UNITS } from "../catalog";
 import { travelKm } from "../geo";
 import { convert, qty } from "../words";
-import { closeAlert, sendAll, writeOut } from "./enquiries";
+import { closeAlert, measuresFor, sendAll, writeOut } from "./enquiries";
 import { marginOf, priceFor } from "./formula";
 export { marginOf, priceFor } from "./formula";
 
@@ -32,8 +32,7 @@ export async function settings(q: Q) {
   const rows = await q("select key, value from settings"), s = Object.fromEntries(rows.map((r) => [r.key, r.value]));
   return { fx: { INR: 1, ...(s.fx ?? {}) } as Record<string, number>, margin: (s.margin ?? { target: 14 }) as { target: number }, quote_days: Number(s.quote_days ?? 7), tax_pct: Number(s.tax_pct ?? 0), company: (s.company ?? { name: "Example Logistics" }) as Row, features: (s.features ?? {}) as Row };
 }
-async function extrasFor(q: Q, base: number, modes: string[], tags: string[], quantity: number): Promise<{ name: string; amount: number }[]> {
-  const sc = await q("select * from surcharges where active order by id");
+function extrasFor(sc: Row[], base: number, modes: string[], tags: string[], quantity: number): { name: string; amount: number }[] {
   return sc.filter((s) => (!s.mode || modes.includes(s.mode)) && (!s.applies_to.length || s.applies_to.some((t: string) => tags.includes(t)))).map((s) => ({ name: s.name as string, amount: r2(s.kind === "percent" ? (base * s.value) / 100 : s.kind === "per_unit" ? s.value * quantity : s.value) }));
 }
 /** Cheapest ways to carry this load with today's partner rates, using up to four legs. */
@@ -44,15 +43,18 @@ export async function options(q: Q, l: Row, quantity: number): Promise<{ options
   const tags: string[] = [...(type?.tags ?? []), ...(l.heavy ? ["oversize"] : [])];
   const rates = await q(`select r.*, p.name partner, o.name "from", d.name "to", o.lat olat, o.lon olon, d.lat dlat, d.lon dlon from rates r join partners p on p.id=r.partner_id join locations o on o.id=r.origin_id join locations d on d.id=r.dest_id
     where r.active and p.status='active' and r.valid_from<=$1 and r.valid_to>=$1 and r.category in ('any',$2)`, [today(), type?.category ?? "any"]);
+  const surcharges = await q("select * from surcharges where active order by id"), sized = { ...l, ...(await measuresFor(q, l, quantity)) } as Row, noRate = new Set<string>();
   const best = new Map<string, CostLeg>(); let skipped = 0;
   for (const r of rates) {
     if (type?.modes?.length && !type.modes.includes(r.mode)) continue;
-    const amount = amountIn(r.unit, l as any, quantity, travelKm(r.mode, [r.olat, r.olon], [r.dlat, r.dlon]));
+    const amount = amountIn(r.unit, sized as any, quantity, travelKm(r.mode, [r.olat, r.olon], [r.dlat, r.dlon]));
     if (amount == null) { skipped++; continue; }
+    if (!s.fx[r.currency]) { noRate.add(r.currency); continue; }
     if (amount < r.band_from || (r.band_to != null && amount > r.band_to)) continue;
-    const cost = r2(Math.max(amount * r.rate, r.min_charge) * (s.fx[r.currency] ?? 1)), key = `${r.origin_id}>${r.dest_id}>${r.mode}`, old = best.get(key);
+    const cost = r2(Math.max(amount * r.rate, r.min_charge) * s.fx[r.currency]), key = `${r.origin_id}>${r.dest_id}>${r.mode}`, old = best.get(key);
     if (!old || cost < old.cost) best.set(key, { rate_id: r.id, partner_id: r.partner_id, partner: r.partner, mode: r.mode, from_id: r.origin_id, to_id: r.dest_id, from: r.from, to: r.to, unit: r.unit, rate: r.rate, currency: r.currency, amount: r2(amount), cost, days: r.transit_days, valid_to: r.valid_to });
   }
+  if (noRate.size) notes.push(`Some partner rates are in ${[...noRate].join(" and ")}, which has no exchange rate in Settings. They were left out.`);
   if (skipped && !best.size) notes.push("Partner rates exist, but the weight or volume of this load is needed to use them.");
   const edges = new Map<number, CostLeg[]>(); for (const e of best.values()) edges.set(e.from_id, [...(edges.get(e.from_id) ?? []), e]);
   const found: CostLeg[][] = [];
@@ -65,7 +67,7 @@ export async function options(q: Q, l: Row, quantity: number): Promise<{ options
   const out: Option[] = [];
   for (const legs of found) {
     if (l.mode_pref && !legs.some((g) => g.mode === l.mode_pref)) continue;
-    const base = r2(legs.reduce((a, g) => a + g.cost, 0)), extras = await cachedExtras(q, base, legs.map((g) => g.mode), tags, quantity), cost = r2(base + extras.reduce((a, e) => a + e.amount, 0)), price = priceFor(cost, s.margin.target);
+    const base = r2(legs.reduce((a, g) => a + g.cost, 0)), extras = extrasFor(surcharges, base, legs.map((g) => g.mode), tags, quantity), cost = r2(base + extras.reduce((a, e) => a + e.amount, 0)), price = priceFor(cost, s.margin.target);
     const until = [today(s.quote_days), ...legs.map((g) => g.valid_to)].sort()[0];
     out.push({ key: legs.map((g) => g.rate_id).join("-"), legs, days: r2(legs.reduce((a, g) => a + g.days, 0)), base, extras, cost, price, margin_pct: marginOf(price, cost), valid_until: until });
     if (out.length > 600) break;
@@ -77,15 +79,22 @@ export async function options(q: Q, l: Row, quantity: number): Promise<{ options
   if (!pick.length && !notes.length) notes.push(l.mode_pref ? `No partner rate covers this route by ${l.mode_pref} today.` : "No partner rate covers this route and cargo today. Add a rate, or price it from a partner's quotation.");
   return { options: pick.sort((a, b) => a.cost - b.cost), notes };
 }
-const extrasMemo = new WeakMap<Q, Map<string, any>>();
-async function cachedExtras(q: Q, base: number, modes: string[], tags: string[], quantity: number): Promise<{ name: string; amount: number }[]> {
-  let m = extrasMemo.get(q); if (!m) extrasMemo.set(q, (m = new Map()));
-  const k = [base, [...new Set(modes)].sort(), tags, quantity].join("|"); if (!m.has(k)) m.set(k, await extrasFor(q, base, modes, tags, quantity)); return m.get(k);
+/** The same options, after the QA agent has checked each one. Screens and drafts use this. */
+export async function checkedOptions(q: Q, l: Row, quantity: number, userId: number | null) {
+  const { options: all, notes } = await options(q, l, quantity), r = await checkedList("pricing", `Priced ${l.ref ?? "a new enquiry"}`, all, priceChecks(l as any, today()), { load_id: l.id, user_id: userId });
+  return { options: r.items, stamp: r.stamp, notes: r.held ? [...notes, `The QA agent held back ${r.held} price${r.held > 1 ? "s" : ""} that did not add up.`] : notes };
+}
+/** A first price for an enquiry that has no load yet, so it is waiting when a person opens the message. Holds no cost or margin, sends nothing and books nothing. */
+export async function draftPrice(q: Q, f: { cargo_type_id: number | null; origin_id: number | null; dest_id: number | null; quantity: number | null; unit: string; weight_t: number | null; volume_cbm: number | null; heavy: boolean; mode_pref: string }) {
+  if (!f.quantity || !f.cargo_type_id || !f.origin_id || !f.dest_id) return null;
+  const { options: o, stamp, notes } = await checkedOptions(q, { ...f, weight_t: f.weight_t ?? convert(f.quantity, f.unit, "tonne"), volume_cbm: f.volume_cbm ?? convert(f.quantity, f.unit, "cubic metre") }, f.quantity, null);
+  if (!o.length) return { price: null, note: notes[0] ?? "", stamp };
+  return { price: o[0].price, days: o[0].days, valid_until: o[0].valid_until, modes: o[0].legs.map((g) => g.mode), route: [o[0].legs[0].from, ...o[0].legs.map((g) => g.to)], quantity: f.quantity, unit: f.unit, on: today(), note: "Draft from today's partner rates. Nothing has been sent.", stamp };
 }
 
 command({
   name: "quote.create", title: "Make a quote", permission: "price.quote",
-  schema: z.object({ load_id: id, option: text(80).default(""), quantity: z.coerce.number().positive().max(1e9).nullish(), price: optNum, currency: z.enum(["INR", "USD", "EUR", "GBP", "AED", "SGD"]).default("INR"), manual_cost: optNum, manual_source: text(200).default(""), manual_until: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullish() }),
+  schema: z.object({ load_id: id, option: text(80).default(""), quantity: z.coerce.number().positive().max(1e9).nullish(), price: optNum, currency: z.enum(["INR", "USD", "EUR", "GBP", "AED", "SGD"]).default("INR"), manual_cost: optNum, manual_source: text(200).default(""), manual_until: optDay }),
   async run(c, a) {
     const l = await c.load(a.load_id, true);
     if (l.parent_id) throw new Problem("Price the whole load, not a batch.");
@@ -98,14 +107,14 @@ command({
     if (a.manual_cost) {
       if (!c.can("rates.manage") && !c.can("price.change")) c.need("price.change");
       if (a.manual_source.length < 3) throw new Problem("Say which partner gave this cost, so it can be checked.");
-      cost = a.manual_cost; until = [today(s.quote_days), a.manual_until ?? today(s.quote_days)].sort()[0]; suggested = priceFor(cost, s.margin.target);
+      cost = r2(a.manual_cost); until = [today(s.quote_days), a.manual_until ?? today(s.quote_days)].sort()[0]; suggested = priceFor(cost, s.margin.target);
     } else {
       const { options: opts, notes } = await options(c.q, l, quantity), o = a.option ? opts.find((x) => x.key === a.option) : opts[0];
       if (!o) throw new Problem(a.option ? "Partner rates have changed. Look at the options again." : notes[0] ?? "No price could be worked out.", 409);
       ({ legs, extras, cost } = o); until = o.valid_until; suggested = o.price;
     }
     if (until < today()) throw new Problem("That partner price has already ended.");
-    const fx = s.fx[a.currency] ?? 1; let price = suggested;
+    const fx = s.fx[a.currency]; if (!fx) throw new Problem(`There is no exchange rate for ${a.currency}. Add it in Settings first.`); let price = suggested;
     if (a.price != null && Math.abs(a.price * fx - suggested) > Math.max(1, fx)) { c.need("price.change"); price = r2(a.price * fx); if (!c.reason.trim() && !c.approved.length) throw new Problem("You changed the calculated price. Add a reason, so the next person understands.", 428, { needsReason: true, canOverride: true, breaches: [{ name: "Price changed by hand", detail: "Say why this price is right." }] }); }
     if (price <= 0) throw new Problem("The price must be more than zero.");
     const min = await c.rule("min_margin"), margin = marginOf(price, cost);
@@ -176,25 +185,28 @@ command({
     const l = await c.load(r.load_id, true);
     if (!["quoted", "enquiry"].includes(l.stage)) throw new Problem(`This load is already ${l.stage}.`, 409);
     await c.q("update quote_recipients set response=$2, response_note=$3, counter_price=$4, responded_at=now() where id=$1", [a.recipient_id, a.response, a.note, a.counter_price]);
-    await c.log("quote.answered", "quote", r.quote_id, `${r.vendor} ${a.response === "negotiating" ? `asked for a better price${a.counter_price ? `: ${cash(a.counter_price, r.currency)}` : ""}` : a.response + " the price"}`, { loadId: r.load_id, reason: a.note });
+    await c.log("quote.answered", "quote", r.quote_id, `${r.vendor} ${a.response === "negotiating" ? `asked for a better price${a.counter_price ? `: ${cash(r2(a.counter_price), r.currency)}` : ""}` : a.response + " the price"}`, { loadId: r.load_id, reason: a.note });
   },
 });
 
 /* ---------------------------------- Booking ---------------------------------- */
 const list = z.array(text(40)).max(500).default([]);
 export async function creditUsed(q: Q, vendorId: number): Promise<number> {
-  const [r] = await q(`select coalesce((select sum(total-paid) from invoices where vendor_id=$1 and status='open'),0) + coalesce((select sum(b.price_inr) from bookings b join loads l on l.id=b.load_id where b.vendor_id=$1 and b.status='active' and l.stage in ('booked','planned','moving','delivered') and not exists (select 1 from invoices i where i.load_id=l.id and i.kind='freight' and i.status<>'cancelled')),0) used`, [vendorId]);
+  // Until the main invoice is made, the whole price counts, less any advance already received.
+  const [r] = await q(`select coalesce((select sum(i.total-i.paid) from invoices i where i.vendor_id=$1 and i.status='open' and (i.kind<>'advance' or exists (select 1 from invoices f where f.load_id=i.load_id and f.kind='freight' and f.status<>'cancelled'))),0) + coalesce((select sum(b.price_inr - coalesce((select sum(i.paid) from invoices i where i.load_id=l.id and i.kind='advance' and i.status<>'cancelled'),0)) from bookings b join loads l on l.id=b.load_id where b.vendor_id=$1 and b.status='active' and l.stage in ('booked','planned','moving','delivered') and not exists (select 1 from invoices i where i.load_id=l.id and i.kind='freight' and i.status<>'cancelled')),0) used`, [vendorId]);
   return r2(r.used);
 }
 command({
   name: "booking.create", title: "Confirm a booking", permission: "booking.confirm",
   schema: z.object({ load_id: id, vendor_id: id, client_name: text(160).default(""), shipper_name: text(160).default(""), acceptance: text(4000).default(""), payment_basis: z.enum(["credit", "advance"]).default("credit"), containers: list, chassis: list, cargo_numbers: list }),
   async run(c, a) {
+    // Bookings are confirmed one at a time, so two at the same moment can't both miss the credit limit or the same cargo numbers.
+    await c.q("select pg_advisory_xact_lock(74120)");
     const l = await c.load(a.load_id, true);
     if (l.parent_id) throw new Problem("Book the whole load, not a batch.");
     if (!["quoted", "booked"].includes(l.stage)) throw new Problem(l.stage === "enquiry" ? "Send a quote before booking." : `This load is already ${l.stage}.`, 409);
-    const r = await c.one("select r.*, q.valid_until, q.status qstatus, q.id qid, q.ref qref from quote_recipients r join quotes q on q.id=r.quote_id where q.load_id=$1 and r.vendor_id=$2 and q.status in ('sent','accepted','expired') order by q.version desc limit 1", [a.load_id, a.vendor_id], "This vendor has not been sent the latest quote.");
-    const v = await c.one("select * from vendors where id=$1", [a.vendor_id]);
+    const r = await c.one("select r.*, q.valid_until, q.quantity qty, q.unit qunit, q.id qid, q.ref qref from quote_recipients r join quotes q on q.id=r.quote_id where q.load_id=$1 and r.vendor_id=$2 and q.status in ('sent','accepted','expired') order by q.version desc limit 1", [a.load_id, a.vendor_id], "This vendor has not been sent the latest quote.");
+    const v = await c.one("select * from vendors where id=$1 for update", [a.vendor_id]);
     if (v.status !== "active") throw new Problem(`${v.name} is not an active vendor.`, 409);
     const [held] = await c.q("select b.*, v.name vendor from bookings b join vendors v on v.id=b.vendor_id where b.load_id=$1 and b.status='active'", [a.load_id]);
     if (held?.vendor_id === a.vendor_id) throw new Problem("This vendor already holds the booking.", 409);
@@ -203,11 +215,12 @@ command({
     await c.check("shipper_details", !a.shipper_name, "The shipper's name is missing.");
     await c.check("quote_expired", r.valid_until < today(), `Quote ${r.qref} expired on ${r.valid_until}.`);
     await c.check("quantity_unconfirmed", l.qty_confirmed == null && l.qty_min !== l.qty_max, "Vendors gave different quantities and the real one is not confirmed.");
+    await c.check("quantity_unconfirmed", l.qty_confirmed != null && (r.qunit !== l.unit || Math.abs(r.qty - l.qty_confirmed) > 1e-6), `The quote was for ${qty(r.qty, r.qunit)}, but the confirmed quantity is ${qty(l.qty_confirmed ?? 0, l.unit)}.`);
     const [{ n: openMatches }] = await c.q("select count(*) n from matches m left join enquiries e on e.id=m.enquiry_id where m.status='open' and (m.load_id=$1 or e.load_id=$1)", [a.load_id]);
     await c.check("open_match", openMatches > 0, "It is not settled whether another enquiry is the same load.");
     if (a.payment_basis === "credit") {
       const used = await creditUsed(c.q, a.vendor_id), over = used + r.total_inr - v.credit_limit;
-      await c.check("credit_limit", over > 0, `${v.name} would be ${inr(over)} over its credit limit of ${inr(v.credit_limit)}.`);
+      await c.check("credit_limit", over > 0, `${v.name} would be ${inr(over)} over its agreed credit.`);
     }
     // The client's name was hidden until now, so this is the first real chance to spot the same cargo under another load.
     const ids = [...a.containers, ...a.chassis, ...a.cargo_numbers].map((x) => x.toUpperCase().replace(/[^A-Z0-9]/g, "")).filter((x) => x.length >= 4);
@@ -229,6 +242,7 @@ command({
     const [b] = await c.q("insert into bookings(ref, load_id, vendor_id, quote_id, client_id, shipper_name, identifiers, acceptance, payment_basis, advance_required, price_inr, override_reason, created_by) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) returning id",
       [ref, a.load_id, a.vendor_id, r.qid, client, a.shipper_name, JSON.stringify({ containers: a.containers, chassis: a.chassis, cargo: a.cargo_numbers, all: ids }), a.acceptance, a.payment_basis, advance, r.total_inr, c.reason, c.user.id]);
     if (advance) await c.q("insert into invoices(ref, load_id, vendor_id, kind, lines, subtotal, total, due_on, created_by) values ($1,$2,$3,'advance',$4,$5,$5,$6,$7)", [await c.ref("invoice"), a.load_id, a.vendor_id, JSON.stringify([{ text: `Advance of ${pct}% for ${ref}`, amount: advance }]), advance, today(2), c.user.id]);
+    await c.q("update quotes set status='superseded' where load_id=$1 and id<>$2 and status in ('ready','sent','accepted')", [a.load_id, r.qid]);
     await c.q("update quotes set status='accepted' where id=$1", [r.qid]);
     await c.q("update quote_recipients set response='accepted', responded_at=coalesce(responded_at,now()) where id=$1", [r.id]);
     await c.q("update enquiries set status=case when vendor_id=$2 then 'won' else 'lost' end, updated_at=now() where load_id=$1 and status<>'withdrawn'", [a.load_id, a.vendor_id]);

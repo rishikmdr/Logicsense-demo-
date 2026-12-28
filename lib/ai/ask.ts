@@ -5,9 +5,9 @@ import { command, inr, Problem, read, text, today, type User } from "../core";
 import { query, type Row } from "../db";
 import { EVENT_TYPES, STAGE_LABEL, STAGES } from "../catalog";
 import { quantityText } from "../words";
-import { claude, explain, last, MODEL } from "./claude";
+import { cached, failed, note, send } from "./claude";
 import { plainSummary } from "../views/company";
-import { agentWork, record, strayFigures, TEAM, type AgentKey, type Stamp } from "./team";
+import { agentWork, record, ruleWork, strayFigures, TEAM, type AgentKey, type Check, type Stamp } from "./team";
 
 export interface Answer { text: string; rows?: { cols: string[]; rows: (string | number)[][] }; links?: { label: string; href: string }[]; note?: string }
 const eventLabel = Object.fromEntries(EVENT_TYPES), date = (d: unknown) => (d ? new Date(d as string).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "Asia/Kolkata" }) : "not set");
@@ -35,58 +35,77 @@ Write money in rupees, using lakh and crore for large amounts. Give load referen
 You can only look things up. If asked to change something, say which page to use.`;
 /** Specialists the coordinator can call. Each has only the tools its own job needs. */
 const SPECIALISTS: Partial<Record<AgentKey, string[]>> = { tracking: ["whats_moving", "find_loads", "open_load"], planning: ["sailings", "find_loads", "open_load"], finance: ["company_figures", "money_owed"], partner: ["partners"], intake: ["vendors", "find_loads", "open_load"] };
-type Evidence = { tool: string; asked: unknown; result: string }[];
-const base = () => ({ model: MODEL, max_tokens: 16000, betas: ["server-side-fallback-2026-07-01" as const], fallbacks: "default" as const, cache_control: { type: "ephemeral" as const }, output_config: { effort: "medium" as const } });
-const textOf = (r: Anthropic.Beta.BetaMessage) => r.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n").trim();
-/** One agent's own loop: think, use its tools, and report. */
-async function loop(system: string, first: string, tools: Anthropic.Beta.BetaTool[], use: (name: string, input: Row) => Promise<string>, turns: number): Promise<string> {
-  const messages: Anthropic.Beta.BetaMessageParam[] = [{ role: "user", content: first }];
-  for (let turn = 0; turn < turns; turn++) {
-    const res = await claude().beta.messages.create({ ...base(), system, tools, messages });
-    if (res.stop_reason === "tool_use") {
-      messages.push({ role: "assistant", content: res.content as Anthropic.Beta.BetaContentBlockParam[] });
-      messages.push({ role: "user", content: await Promise.all(res.content.filter((b) => b.type === "tool_use").map(async (b): Promise<Anthropic.Beta.BetaToolResultBlockParam> => {
-        try { return { type: "tool_result", tool_use_id: b.id, content: await use(b.name, (b.input ?? {}) as Row) }; }
+/** What was looked up: `data` is everything the page returned, `result` is the part the agent was shown. */
+type Evidence = { tool: string; asked: unknown; data: unknown; result: string }[];
+const SHOWN = 60_000, MOST_TASKS = 8, MOST_QUESTIONS = 40;
+const cut = (t: string) => (t.length > SHOWN ? `${t.slice(0, SHOWN)}\n[Cut here. There is more than fits. Ask for something narrower, or say that the list is not complete.]` : t);
+/** After a safety hand-over to another model in the middle of an answer, the first model's unfinished tool calls and thoughts must not be repeated back. Everything else goes back exactly as it came. */
+const keep = (c: Anthropic.Beta.BetaContentBlock[]) => { const at = c.findLastIndex((b) => b.type === "fallback"); return c.filter((b, i) => i > at || !["thinking", "redacted_thinking", "tool_use"].includes(b.type)) as Anthropic.Beta.BetaContentBlockParam[]; };
+/** One agent's own loop: think, use its tools, and report. `check` is the QA agent's look at the report; a weak report goes back once in the same conversation. History is only ever added to. */
+async function loop(o: { system: string; first: string; tools: Anthropic.Beta.BetaTool[]; use: (name: string, input: Row) => Promise<string>; turns: number; check?: (out: string) => string[] }): Promise<{ text: string; sentBack: string[]; problems: string[] }> {
+  const messages: Anthropic.Beta.BetaMessageParam[] = [{ role: "user", content: o.first }]; let sentBack: string[] = [];
+  for (let turn = 0; turn < o.turns; turn++) {
+    const res = await send({ system: cached(o.system), tools: o.tools, messages, cache_control: { type: "ephemeral" }, output_config: { effort: "medium" } }), said = keep(res.content);
+    const calls = said.filter((b): b is Anthropic.Beta.BetaToolUseBlockParam => b.type === "tool_use");
+    if (res.stop_reason === "tool_use" && calls.length) {
+      messages.push({ role: "assistant", content: said });
+      messages.push({ role: "user", content: await Promise.all(calls.map(async (b): Promise<Anthropic.Beta.BetaToolResultBlockParam> => {
+        try { return { type: "tool_result", tool_use_id: b.id, content: await o.use(b.name, (b.input ?? {}) as Row) }; }
         catch (e) { return { type: "tool_result", tool_use_id: b.id, is_error: true, content: e instanceof Problem ? e.message : "This could not be looked up." }; }
       })) });
       continue;
     }
-    const out = textOf(res); if (res.stop_reason !== "end_turn" || !out) throw new Error(`Claude gave no usable answer (${res.stop_reason}).`);
-    return out;
+    const text = res.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n").trim(); if (!text) throw new Error("Claude gave an empty answer.");
+    const problems = o.check?.(text) ?? [];
+    if (!problems.length || sentBack.length) return { text, sentBack, problems };
+    sentBack = problems; messages.push({ role: "assistant", content: said }, { role: "user", content: `The QA agent sent this back. Fix it, using only what you looked up:\n${problems.map((x) => `- ${x}`).join("\n")}` });
   }
   throw new Error("The question needed too many steps.");
 }
+const REF = /\b(?:LD|EN|QT|INV|BK|CL)-\d+(?:-\d+)?/g;
+/** Every amount and every reference in a text must be in what was looked up. */
+function unsupported(text: string, seen: Evidence, also = ""): string[] {
+  const all = seen.map((e) => JSON.stringify(e.data)).join(" ") + also.toUpperCase();
+  return [...strayFigures(text, seen.map((e) => e.data)).map((b) => `${b} was not found in the records.`), ...[...new Set(text.match(REF) ?? [])].filter((x) => !new RegExp(`${x}(?![\\d-])`).test(all)).map((x) => `${x} was not found in the records.`)];
+}
 async function specialist(agent: AgentKey, task: string, u: User, trace: string, evidence: Evidence): Promise<string> {
   const mine = TOOLS.filter((t) => SPECIALISTS[agent]!.includes(t.name)), started = Date.now(), log: Evidence = [];
-  const out = await loop(`You are the ${TEAM[agent].name} at a logistics company, one of a team of agents. Your job: ${TEAM[agent].job}\nThe coordinator gives you one task. Look it up and report the facts that answer it, briefly, with references and figures.\n${RULES}`, `Today is ${today()}.\n\n${task}`,
-    mine.map((t) => ({ name: t.name, description: t.description, input_schema: t.input })), async (name, input) => {
+  const { text, sentBack, problems } = await loop({
+    system: `You are the ${TEAM[agent].name} at a logistics company, one of a team of agents. Your job: ${TEAM[agent].job}\nThe coordinator gives you one task. Look it up and report the facts that answer it, briefly, with references and figures.\n${RULES}`, first: `Today is ${today()}.\n\n${task}`, turns: 7,
+    tools: mine.map((t) => ({ name: t.name, description: t.description, input_schema: t.input })),
+    use: async (name, input) => {
       const t = mine.find((x) => x.name === name); if (!t) throw new Problem("No such tool.");
-      const result = JSON.stringify(trim(t.view, await read(t.view, u, t.params(input)))).slice(0, 120_000); log.push({ tool: name, asked: input, result }); return result;
-    }, 6);
+      // The page itself checks the person's permission, so an agent can never see more than the person asking.
+      const data = trim(t.view, await read(t.view, u, t.params(input))), result = cut(JSON.stringify(data)); log.push({ tool: name, asked: input, data, result }); return result;
+    }, check: (out) => unsupported(out, log, task) });
   evidence.push(...log);
-  const bad = strayFigures(out, log.map((x) => JSON.parse(safe(x.result)))), stamp: Stamp = { run: null, agent, by: "Claude", qa: bad.length ? "held" : "passed", qa_by: "QA agent, built-in checks", attempts: 1, notes: bad.map((b) => `Sent back: ${b} is not in what was looked up.`), checks: 1 };
+  const stamp: Stamp = { run: null, agent, by: "Claude", qa: problems.length ? "held" : sentBack.length ? "corrected" : "passed", qa_by: "QA agent, built-in checks", attempts: sentBack.length ? 2 : 1, notes: [...sentBack.map((x) => `Sent back: ${x}`), ...problems.map((x) => `Held back: ${x}`)], checks: 2 };
   await record(query, { agent, task, trace, user_id: u.id, stamp, ms: Date.now() - started });
-  return out + (bad.length ? `\n\n[QA agent: do not use these figures, they were not found in the records: ${bad.join(", ")}]` : "");
+  if (problems.length) throw new Problem(`The QA agent held back this report, because it had facts that are not in the records. Say that this part could not be confirmed.`);
+  return text;
 }
-/** A cut-off result is still searchable for figures, even though it is no longer valid JSON. */
-const safe = (s: string) => { try { JSON.parse(s); return s; } catch { return JSON.stringify(s); } };
 const COORDINATOR = `You are the coordinator of a team of agents at a logistics company. You answer people's questions by handing work to the right agents, then putting their reports together.
 Agents: ${Object.entries(SPECIALISTS).map(([k]) => `${k} (${TEAM[k as AgentKey].job})`).join(" ")}
 Ask several agents at once when a question touches several areas. Ask again if a report leaves a gap. Never answer a question about the business from memory.
 Answer in plain, short sentences. Lead with the answer.
 ${RULES}`;
 async function withTeam(q: string, u: User, trace: string, evidence: Evidence, comments: string): Promise<string | null> {
+  let tasks = 0;
   try {
-    const out = await loop(COORDINATOR, `Today is ${today()}. I am ${u.personas.join(" and ") || "a member of staff"}.\n\n${q}${comments ? `\n\nThe QA agent sent back the earlier answer. Fix this:\n${comments}` : ""}`,
-      [{ name: "hand_over", description: "Give one agent one clear task. Include the references, dates and places it needs, because it does not see the question.", input_schema: { type: "object", properties: { agent: { type: "string", enum: Object.keys(SPECIALISTS) }, task: { type: "string" } }, required: ["agent", "task"], additionalProperties: false } }],
-      async (_, i) => { if (!SPECIALISTS[i.agent as AgentKey] || !i.task) throw new Problem("Choose one of the agents and give it a task."); return specialist(i.agent, String(i.task).slice(0, 2000), u, trace, evidence); }, 5);
-    last.ok = true; last.message = ""; last.at = Date.now(); return out;
-  } catch (e) { last.ok = false; last.message = explain(e); last.at = Date.now(); console.error(JSON.stringify({ level: "error", at: "ask", message: explain(e) })); return null; }
+    const { text } = await loop({ system: COORDINATOR, first: `Today is ${today()}. I am ${u.personas.join(" and ") || "a member of staff"}.\n\n${q}${comments ? `\n\nThe QA agent sent back the earlier answer. Fix this:\n${comments}` : ""}`, turns: 5,
+      tools: [{ name: "hand_over", description: "Give one agent one clear task. Include the references, dates and places it needs, because it does not see the question.", input_schema: { type: "object", properties: { agent: { type: "string", enum: Object.keys(SPECIALISTS) }, task: { type: "string" } }, required: ["agent", "task"], additionalProperties: false } }],
+      use: async (name, i) => {
+        if (name !== "hand_over" || typeof i.agent !== "string" || !Object.hasOwn(SPECIALISTS, i.agent) || typeof i.task !== "string" || !i.task.trim()) throw new Problem("Choose one of the agents and give it a task.");
+        if (++tasks > MOST_TASKS) throw new Problem("That is enough for one question. Answer with what you have.");
+        return specialist(i.agent as AgentKey, i.task.slice(0, 2000), u, trace, evidence);
+      } });
+    note(true); return text;
+  } catch (e) { failed("ask", e); return null; }
 }
 /** Which agent answers a question when Claude is not connected. */
 function route(q: string): AgentKey { const t = q.toLowerCase(), has = (...w: string[]) => w.some((x) => t.includes(x)); return /\b(ld|en|qt|inv|bk)-\d+/.test(t) ? "tracking" : has("owe", "overdue", "unpaid", "invoice", "receivable", "payment", "revenue", "profit", "margin", "sales", "quarter", "target", "business", "how are we doing") ? "finance" : has("space", "ship", "vessel", "sailing", "voyage") ? "planning" : has("partner", "transporter", "carrier") && !has("late", "delay") ? "partner" : "tracking"; }
 /** Without Claude, common questions are still answered from the same live pages. */
-async function builtIn(q: string, u: User): Promise<Answer> {
+async function builtIn(q: string, u: User, read: (name: string, u: User, p: Record<string, string>) => Promise<unknown>): Promise<Answer> {
   const t = q.toLowerCase(), has = (...w: string[]) => w.some((x) => t.includes(x)), ref = /\b(LD|EN|QT|INV|BK)-\d+(?:-\d+)?\b/i.exec(q)?.[0];
   if (ref) {
     const hit = ((await read("search", u, { q: ref })) as Row[]).find((x) => x.kind === "load"); if (!hit) return { text: `I can't find ${ref.toUpperCase()} among the loads you can see.` };
@@ -102,26 +121,32 @@ async function builtIn(q: string, u: User): Promise<Answer> {
   if (has("moving", "where", "load", "track") || place) { const r = (await read("loads", u, { q: place ?? "", limit: "10", stage: has("moving") ? "moving" : "" })) as Row; if (r.rows.length) return { text: `I found ${r.total} open load${r.total === 1 ? "" : "s"}${place ? ` for ${place}` : ""}.`, rows: { cols: ["Load", "Stage", "Quantity", "Route"], rows: r.rows.map((l: Row) => [l.ref, STAGE_LABEL[l.stage], quantityText(l as any), `${l.origin ?? "?"} to ${l.destination ?? "?"}`]) }, links: [{ label: "Open the load board", href: "/loads" }] }; }
   return { text: "I couldn't work that one out. Try a load number, or ask about late loads, free space on ships, money owed, revenue or partners." };
 }
+const whole = (a: Answer) => [a.text, ...(a.rows?.rows ?? []).map((r) => r.join(" | "))].join("\n");
 async function ask(question: string, u: User): Promise<{ out: Answer; by: string; stamp: Stamp; trace: string }> {
   const trace = `ask:${randomUUID().slice(0, 8)}`, evidence: Evidence = [];
-  const figures = () => evidence.map((x) => JSON.parse(safe(x.result)));
+  const [{ n }] = await query("select count(*) n from ask_log where user_id=$1 and answered_by='Claude' and created_at>now()-interval '1 hour'", [u.id]), many = n >= MOST_QUESTIONS;
+  const checks: Check<Answer>[] = [
+    { name: "There is an answer", test: (a) => !a.text.trim() && "There is no answer." },
+    { name: "Every amount, load and reference was looked up", test: (a) => unsupported(whole(a), evidence, question)[0] },
+    { name: "Nothing the person may not see", test: (a) => !u.permissions.includes("profit.view") && /\b(profit|margin)[^.]{0,40}(₹|\d+(\.\d+)?\s*%)/i.test(whole(a)) && "It shows profit to someone who may not see it." },
+  ];
   const { out, stamp } = await agentWork<Answer>({
-    agent: "coordinator", task: `Answered "${question.slice(0, 160)}"`, trace, user_id: u.id,
-    ai: async (comments) => { const text = await withTeam(question, u, trace, evidence, comments); return text ? { text } : null; },
+    agent: "coordinator", task: `Answered "${question.slice(0, 160)}"`, trace, user_id: u.id, seconds: 90,
+    ai: many ? undefined : async (comments) => { const text = await withTeam(question, u, trace, evidence, comments); return text ? { text } : null; },
     builtIn: async () => {
-      const agent = route(question), started = Date.now(); let a: Answer;
-      try { a = await builtIn(question, u); } catch (e) { if (!(e instanceof Problem)) throw e; a = { text: e.message }; }
-      evidence.length = 0; evidence.push({ tool: "built-in", asked: question, result: JSON.stringify(a) });
-      await record(query, { agent, task: `Looked up "${question.slice(0, 160)}"`, trace, user_id: u.id, ms: Date.now() - started, stamp: { run: null, agent, by: "built-in", qa: "passed", qa_by: "QA agent, built-in checks", attempts: 1, notes: [], checks: 3 } });
+      const agent = route(question); let a: Answer; evidence.length = 0;
+      // What was looked up is kept apart from the answer, so the check compares the two.
+      const look = async (name: string, who: User, p: Record<string, string>) => {
+        const data = await read(name, who, p) as Row; evidence.push({ tool: name, asked: p, data, result: "" });
+        if (name === "money") evidence.push({ tool: "totals", asked: "", data: { owed: data.aging.b0 + data.aging.b1 + data.aging.b2 + data.aging.b3, overdue: data.aging.b1 + data.aging.b2 + data.aging.b3 }, result: "" }); return data;
+      };
+      try { a = await builtIn(question, u, look); } catch (e) { if (!(e instanceof Problem)) throw e; a = { text: e.message }; }
+      if (many) a.note = `You have asked ${MOST_QUESTIONS} questions in the last hour, so this one was answered without Claude.`;
+      await ruleWork(query, { agent, task: `Looked up "${question.slice(0, 160)}"`, trace, user_id: u.id, checks: checks.map((c) => ({ name: c.name, test: () => c.test(a) })) });
       return a;
     },
-    checks: [
-      { name: "There is an answer", test: (a) => !a.text.trim() && "There is no answer." },
-      { name: "Every amount was looked up", test: (a) => { const bad = strayFigures(a.text, figures()); return bad.length ? `${bad[0]} was not found in the records.` : null; } },
-      { name: "Every load mentioned was looked up", test: (a) => { const all = evidence.map((e) => e.result).join(" ") + question.toUpperCase(), bad = [...a.text.matchAll(/\bLD-\d+(?:-\d+)?/g)].map((m) => m[0]).find((x) => !all.includes(x)); return bad ? `${bad} was not found in the records.` : null; } },
-      { name: "Nothing the person may not see", test: (a) => !u.permissions.includes("profit.view") && /\b(profit|margin)[^.]{0,40}(₹|\d+(\.\d+)?\s*%)/i.test(a.text) && "It shows profit to someone who may not see it." },
-    ],
-    review: { brief: `A person asked: "${question}". The coordinator answered using what the agents looked up. Check that the answer is correct, complete and supported.`, get evidence() { return evidence.map((e) => `${e.tool} ${JSON.stringify(e.asked)}\n${e.result.slice(0, 40_000)}`).join("\n\n") || "Nothing was looked up."; }, show: (a) => a.text },
+    checks,
+    review: { brief: `A person asked: "${question}". The coordinator answered using what the agents looked up. Check that the answer is correct, complete and supported. Where the evidence says it was cut, a claim that everything was counted is not supported.`, get evidence() { return evidence.map((e) => `${e.tool} ${JSON.stringify(e.asked)}\n${e.result}`).join("\n\n") || "Nothing was looked up."; }, show: (a) => a.text },
   });
   return { out, by: stamp.by === "Claude" ? "Claude" : "built-in answers", stamp, trace };
 }

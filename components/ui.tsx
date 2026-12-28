@@ -51,9 +51,11 @@ export function AppProvider({ user, children }: { user: User; children: ReactNod
   const refreshCounts = useCallback(() => { call("/api/view/counts").then(setCounts).catch(() => {}); }, []), refreshLists = useCallback(() => { call("/api/view/lists").then(setLists).catch(() => {}); }, []);
   useEffect(() => { refreshLists(); refreshCounts(); const t = setInterval(() => { if (!document.hidden) refreshCounts(); }, 45_000); return () => clearInterval(t); }, [refreshCounts, refreshLists]);
   const value = useMemo<App>(() => ({ user, can: (...p) => p.some((x) => user.permissions.includes(x)), lists: lists ?? { cargo: [], places: [], vendors: [], partners: [], people: [], branches: [], features: {}, fx: {}, loading: true }, counts, refreshCounts, refreshLists, toast, ask }), [user, lists, counts, refreshCounts, refreshLists, toast, ask]);
+  // Messages sit in the browser's top layer, so an open window never hides them.
+  const toastBox = useRef<HTMLDivElement>(null); useEffect(() => { const el = toastBox.current; if (!el?.showPopover) return; if (el.matches(":popover-open")) el.hidePopover(); if (toasts.length) el.showPopover(); }, [toasts]);
   return <Ctx.Provider value={value}>{children}
     {dialog && <AskDialog {...dialog} />}
-    <div className="toasts" role="status" aria-live="polite">{toasts.map((t) => <div key={t.id} className={`toast${t.bad ? " bad" : ""}`}>{t.bad ? <OctagonAlert size={18} /> : <CheckCircle2 size={18} />}<span>{t.text}</span><button aria-label="Dismiss" onClick={() => setToasts((x) => x.filter((y) => y.id !== t.id))}><X size={16} /></button></div>)}</div>
+    <div ref={toastBox} popover="manual" className="toasts" role="status" aria-live="polite">{toasts.map((t) => <div key={t.id} className={`toast${t.bad ? " bad" : ""}`}>{t.bad ? <OctagonAlert size={18} /> : <CheckCircle2 size={18} />}<span>{t.text}</span><button aria-label="Dismiss" onClick={() => setToasts((x) => x.filter((y) => y.id !== t.id))}><X size={16} /></button></div>)}</div>
   </Ctx.Provider>;
 }
 function AskDialog({ title, text, label, needText, confirm, danger, value, done }: Dialog & { done: (v: string | null) => void }) {
@@ -127,8 +129,8 @@ export function Modal({ title, onClose, children, footer, wide }: { title: React
   const ref = useRef<HTMLDialogElement>(null), id = useId(); useEffect(() => { const d = ref.current!; if (!d.open) d.showModal(); return () => d.close(); }, []);
   return <dialog ref={ref} className={wide ? "wide" : ""} aria-labelledby={id} onCancel={(e) => { e.preventDefault(); onClose(); }} onMouseDown={(e) => { if (e.target === ref.current) onClose(); }}><header><h2 id={id}>{title}</h2><button className="btn icon small quiet" aria-label="Close" onClick={onClose}><X size={18} /></button></header><div className="body">{children}</div>{footer && <footer>{footer}</footer>}</dialog>;
 }
-export function Tabs({ tabs, value, onChange }: { tabs: { key: string; label: string; n?: number }[]; value: string; onChange: (k: string) => void }) { return <div className="tabs" role="tablist">{tabs.map((t) => <button key={t.key} role="tab" aria-selected={t.key === value} onClick={() => onChange(t.key)}>{t.label}{t.n ? <span className="n">{t.n}</span> : null}</button>)}</div>; }
-export function Segments<T extends string>({ options, value, onChange, label }: { options: { key: T; label: string }[]; value: T; onChange: (k: T) => void; label: string }) { return <div className="segs" role="group" aria-label={label}>{options.map((o) => <button key={o.key} aria-pressed={o.key === value} onClick={() => onChange(o.key)}>{o.label}</button>)}</div>; }
+export function Tabs({ tabs, value, onChange }: { tabs: { key: string; label: string; n?: number }[]; value: string; onChange: (k: string) => void }) { return <div className="tabs" role="tablist">{tabs.map((t) => <button type="button" key={t.key} role="tab" aria-selected={t.key === value} onClick={() => onChange(t.key)}>{t.label}{t.n ? <span className="n">{t.n}</span> : null}</button>)}</div>; }
+export function Segments<T extends string>({ options, value, onChange, label }: { options: { key: T; label: string }[]; value: T; onChange: (k: T) => void; label: string }) { return <div className="segs" role="group" aria-label={label}>{options.map((o) => <button type="button" key={o.key} aria-pressed={o.key === value} onClick={() => onChange(o.key)}>{o.label}</button>)}</div>; }
 
 export interface Col<R = Any> { key: string; label: string; num?: boolean; render?: (r: R) => ReactNode; sort?: (r: R) => Any; hideOnPhone?: boolean }
 /** Sortable table that turns into cards on a phone. */
@@ -163,6 +165,7 @@ export function QaStamp({ stamp }: { stamp?: Any }) {
 export const AGENT: Record<string, string> = { coordinator: "Coordinator", intake: "Intake agent", duplicate: "Duplicate agent", pricing: "Pricing agent", planning: "Planning agent", tracking: "Tracking agent", partner: "Partner agent", finance: "Finance agent", qa: "QA agent" };
 /** Pages read filters from the address, so a view can be shared and the back button works. */
 export function useQuery(): [URLSearchParams, (change: Record<string, string | null>) => void] {
-  const router = useRouter(), path = usePathname(), q = useSearchParams();
-  return [q as unknown as URLSearchParams, useCallback((change) => { const n = new URLSearchParams(location.search); for (const [k, v] of Object.entries(change)) if (v == null || v === "") n.delete(k); else n.set(k, v); router.replace(`${path}${n.size ? `?${n}` : ""}`, { scroll: false }); }, [router, path])];
+  const path = usePathname(), q = useSearchParams();
+  // Changes the address at once, so two quick clicks never undo each other.
+  return [q as unknown as URLSearchParams, useCallback((change) => { const n = new URLSearchParams(location.search); for (const [k, v] of Object.entries(change)) if (v == null || v === "") n.delete(k); else n.set(k, v); history.replaceState(null, "", `${path}${n.size ? `?${n}` : ""}`); }, [path])];
 }

@@ -1,5 +1,5 @@
 import ExcelJS from "exceljs";
-import { Problem, type User } from "./core";
+import { Problem, TZ, type User } from "./core";
 import { query, type Row } from "./db";
 import { execute } from "./core";
 
@@ -8,22 +8,25 @@ const cell = (v: unknown): string => {
   if (v == null) return "";
   if (v instanceof Date) return v.toISOString().slice(0, 10);
   if (typeof v === "object") { const o = v as Row; if ("result" in o) return cell(o.result); if ("text" in o) return cell(o.text); if (Array.isArray(o.richText)) return o.richText.map((t: Row) => t.text).join(""); return ""; }
-  return String(v).trim();
+  // The mark that keeps formula-like text as text is not part of the value.
+  return String(v).trim().replace(/^'(?=[=+\-@])/, "");
 };
+const localDay = (d: Date) => new Intl.DateTimeFormat("en-CA", { timeZone: TZ }).format(d);
 /** Rows of the first sheet as text, with a size limit so one file can't exhaust the server. */
 export async function sheetRows(data: Buffer, limit = 5000): Promise<string[][]> {
   const wb = new ExcelJS.Workbook(); await wb.xlsx.load(data as unknown as Buf); const ws = wb.worksheets[0]; if (!ws) return [];
   if (ws.rowCount > limit + 1) throw new Problem(`Use at most ${limit} rows in one file.`);
   const out: string[][] = [];
-  ws.eachRow((r) => { const row: string[] = []; for (let i = 1; i <= Math.min(40, r.cellCount); i++) row.push(cell(r.getCell(i).value)); out.push(row); }); return out;
+  ws.eachRow({ includeEmpty: true }, (r) => { const row: string[] = []; for (let i = 1; i <= Math.min(40, r.cellCount); i++) row.push(cell(r.getCell(i).value)); out.push(row); }); return out;
 }
 /** Text that starts like a formula is stored as text, so an opened file can never run anything. */
-const safe = (v: unknown) => (typeof v === "string" && /^[=+\-@\t\r]/.test(v) ? "'" + v : v ?? "");
+const safe = (v: unknown) => (typeof v === "string" && /^[=+\-@\t\r]/.test(v) && !/^\+[\d ()-]+$/.test(v) ? "'" + v : v ?? "");
 export async function workbook(title: string, cols: { key: string; label: string; money?: boolean; width?: number }[], rows: Row[]): Promise<Buffer> {
-  const wb = new ExcelJS.Workbook(), ws = wb.addWorksheet(title.slice(0, 31), { views: [{ state: "frozen", ySplit: 1 }] });
+  const wb = new ExcelJS.Workbook(), ws = wb.addWorksheet(/^history$/i.test(title) ? "History log" : title.slice(0, 31), // Excel keeps the name "History" for itself.
+    { views: [{ state: "frozen", ySplit: 1 }] });
   ws.columns = cols.map((c) => ({ header: c.label, key: c.key, width: c.width ?? Math.max(12, c.label.length + 3), style: c.money ? { numFmt: "#,##0.00" } : {} }));
   ws.getRow(1).font = { bold: true, color: { argb: "FFFFFFFF" } }; ws.getRow(1).fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF12262B" } };
-  for (const r of rows) ws.addRow(Object.fromEntries(cols.map((c) => [c.key, safe(r[c.key] instanceof Date ? r[c.key].toISOString().slice(0, 10) : r[c.key])])));
+  for (const r of rows) ws.addRow(Object.fromEntries(cols.map((c) => [c.key, safe(r[c.key] instanceof Date ? localDay(r[c.key]) : r[c.key])])));
   if (rows.length) ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: cols.length } };
   return Buffer.from(await wb.xlsx.writeBuffer());
 }

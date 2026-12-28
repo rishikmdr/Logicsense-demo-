@@ -242,4 +242,216 @@ alter table alerts add column run_id int;
 alter table messages add column run_id int;
 `,
   },
+  {
+    id: "004_safeguards",
+    sql: `
+drop view load_money;
+alter table vendors alter column credit_limit type numeric(18,2);
+alter table voyages alter column min_cost type numeric(18,2);
+alter table loads alter column price type numeric(18,2);
+alter table enquiries alter column target_price type numeric(18,2);
+alter table rates alter column min_charge type numeric(18,2);
+alter table quotes alter column total type numeric(18,2), alter column total_inr type numeric(18,2), alter column cost_inr type numeric(18,2);
+alter table quote_recipients alter column total type numeric(18,2), alter column total_inr type numeric(18,2), alter column counter_price type numeric(18,2);
+alter table bookings alter column price_inr type numeric(18,2), alter column advance_required type numeric(18,2);
+alter table legs alter column agreed_cost type numeric(18,2);
+alter table allocations alter column cost_inr type numeric(18,2), alter column saving_inr type numeric(18,2);
+alter table invoices alter column subtotal type numeric(18,2), alter column total type numeric(18,2), alter column paid type numeric(18,2);
+alter table partner_bills alter column agreed type numeric(18,2), alter column billed type numeric(18,2), alter column approved type numeric(18,2), alter column paid type numeric(18,2);
+alter table payments alter column amount type numeric(18,2);
+alter table charges alter column amount type numeric(18,2);
+alter table claims alter column amount type numeric(18,2), alter column settled type numeric(18,2);
+alter table targets alter column revenue type numeric(18,2);
+alter table fuel_entries alter column amount type numeric(18,2);
+alter table maintenance alter column cost type numeric(18,2);
+alter table rates alter column rate type numeric(18,4);
+alter table voyages alter column cost_per_t type numeric(18,4);
+create view load_money as
+select l.id load_id, l.price + coalesce(ch.billable,0) revenue,
+  (case when coalesce(g.n,0)=0 then coalesce(q.cost_inr,0)
+        when l.stage in ('delivered','invoiced','closed') or (g.starts and g.ends) then g.cost + coalesce(q.extras,0)
+        else greatest(coalesce(q.cost_inr,0), g.cost + coalesce(q.extras,0)) end) + coalesce(ch.spent,0) + coalesce(cl.lost,0) cost
+from loads l
+left join lateral (select min(a.cost_inr) cost_inr, sum((e->>'amount')::numeric) extras from quotes a left join lateral jsonb_array_elements(a.breakdown->'extras') e on true where a.load_id=l.id and a.status='accepted') q on true
+left join lateral (select count(*) n, sum(coalesce(b.cost, x.agreed_cost)) cost, bool_or(x.from_id=l.origin_id) and l.stage<>'booked' starts, bool_or(x.to_id=l.dest_id) ends
+  from (select l.id union all select k.id from loads k where k.parent_id=l.id) f join legs x on x.load_id=f.id
+  left join lateral (select sum(coalesce(approved,billed)) cost from partner_bills where leg_id=x.id and status<>'disputed') b on true where x.status<>'cancelled') g on true
+left join lateral (select sum(c.amount) spent, sum(c.amount) filter (where c.bill_vendor) billable from (select l.id union all select k.id from loads k where k.parent_id=l.id) f join charges c on c.load_id=f.id) ch on true
+left join lateral (select sum(settled) lost from claims where load_id=l.id and against='us' and status='settled') cl on true
+where l.parent_id is null and l.price is not null;
+
+alter table users
+  add constraint users_email_plain check (email = lower(email));
+alter table locations
+  add constraint locations_kind_known check (kind in ('port','city','airport','rail','border')),
+  add constraint locations_on_earth check (lat between -90 and 90 and lon between -180 and 180);
+alter table vendors
+  add constraint vendors_status_known check (status in ('active','paused','blocked')),
+  add constraint vendors_credit_not_negative check (credit_limit >= 0 and credit_days >= 0);
+alter table partners
+  add constraint partners_status_known check (status in ('active','paused','blocked')),
+  add constraint partners_tracking_known check (tracking in ('gps','phone','whatsapp','ship','email'));
+alter table voyages
+  add constraint voyages_status_known check (status in ('open','closed')),
+  add constraint voyages_mode_known check (mode in ('road','rail','sea','air','pipeline')),
+  add constraint voyages_space_real check (capacity_t > 0 and capacity_cbm > 0 and committed_t >= 0 and committed_cbm >= 0),
+  add constraint voyages_cost_not_negative check (cost_per_t >= 0 and min_cost >= 0);
+alter table loads
+  add constraint loads_quantity_not_negative check (qty_min >= 0 and qty_max >= 0 and qty_confirmed >= 0),
+  add constraint loads_size_not_negative check (weight_t >= 0 and volume_cbm >= 0 and packages >= 0),
+  add constraint loads_price_not_negative check (price >= 0),
+  add constraint loads_currency_known check (currency in ('INR','USD','EUR','GBP','AED','SGD')),
+  add constraint loads_mode_known check (mode_pref = '' or mode_pref in ('road','rail','sea','air','pipeline')),
+  add constraint loads_not_own_batch check (parent_id <> id);
+alter table messages
+  add constraint messages_channel_known check (channel in ('email','whatsapp','phone','file','form','sms','other')),
+  add constraint messages_direction_known check (direction in ('in','out')),
+  add constraint messages_account_known check (account in ('company','personal')),
+  add constraint messages_status_known check (status in ('new','answered','enquiry','closed','sent')),
+  add constraint messages_delivery_known check (delivery in ('','waiting','sending','sent','failed','not connected','no address','not checked','example')),
+  add constraint messages_purpose_known check (purpose in ('enquiry','update','quote','reply','details','progress','invoice','ask_update'));
+alter table files
+  add constraint files_size_real check (size >= 0);
+alter table enquiries
+  add constraint enquiries_quantity_not_negative check (quantity >= 0 and weight_t >= 0 and volume_cbm >= 0 and packages >= 0 and target_price >= 0),
+  add constraint enquiries_currency_known check (target_currency in ('INR','USD','EUR','GBP','AED','SGD')),
+  add constraint enquiries_mode_known check (mode_pref = '' or mode_pref in ('road','rail','sea','air','pipeline'));
+alter table rates
+  add constraint rates_mode_known check (mode in ('road','rail','sea','air','pipeline')),
+  add constraint rates_currency_known check (currency in ('INR','USD','EUR','GBP','AED','SGD')),
+  add constraint rates_amount_real check (rate > 0 and min_charge >= 0 and band_from >= 0 and band_to >= band_from),
+  add constraint rates_dates_in_order check (valid_to >= valid_from),
+  add constraint rates_two_places check (origin_id <> dest_id);
+alter table surcharges
+  add constraint surcharges_value_not_negative check (value >= 0);
+alter table quotes
+  add constraint quotes_amount_real check (quantity > 0 and total > 0 and total_inr > 0 and cost_inr >= 0 and fx > 0),
+  add constraint quotes_currency_known check (currency in ('INR','USD','EUR','GBP','AED','SGD')),
+  add constraint quotes_version_real check (version > 0);
+alter table quote_recipients
+  add constraint quote_recipients_amount_real check (total > 0 and total_inr > 0 and counter_price >= 0);
+alter table bookings
+  add constraint bookings_amount_not_negative check (price_inr >= 0 and advance_required >= 0),
+  add constraint bookings_basis_known check (payment_basis in ('credit','advance'));
+alter table legs
+  add constraint legs_mode_known check (mode in ('road','rail','sea','air','pipeline')),
+  add constraint legs_currency_known check (currency in ('INR','USD','EUR','GBP','AED','SGD')),
+  add constraint legs_cost_not_negative check (agreed_cost >= 0),
+  add constraint legs_update_every_real check (update_every_hours > 0);
+alter table allocations
+  add constraint allocations_size_not_negative check (weight_t >= 0 and volume_cbm >= 0 and cost_inr >= 0);
+alter table tracking_events
+  add constraint tracking_events_type_known check (type in ('picked_up','departed','position','arrived','customs_hold','customs_cleared','port_wait','border_wait','breakdown','condition','damage','delay','delivered','note'));
+alter table alerts
+  add constraint alerts_area_known check (area in ('enquiry','movement','port','cargo','partner','money','claim'));
+alter table load_documents
+  add constraint load_documents_phase_known check (phase in ('dispatch','delivery'));
+alter table load_checks
+  add constraint load_checks_phase_known check (phase in ('dispatch','delivery'));
+alter table invoices
+  add constraint invoices_kind_known check (kind in ('freight','advance','extra')),
+  add constraint invoices_amount_not_negative check (total >= 0 and tax_pct between 0 and 100),
+  add constraint invoices_paid_within_total check (paid >= 0 and paid <= total + 0.01);
+alter table partner_bills
+  add constraint partner_bills_amount_not_negative check (agreed >= 0 and billed >= 0 and approved >= 0),
+  add constraint partner_bills_paid_within_approved check (paid >= 0 and paid <= coalesce(approved, 0) + 0.01);
+alter table payments
+  add constraint payments_for_one_bill check ((direction = 'in' and invoice_id is not null and bill_id is null) or (direction = 'out' and bill_id is not null and invoice_id is null)),
+  add constraint payments_method_known check (method in ('bank','cheque','upi','cash','card'));
+alter table charges
+  add constraint charges_amount_real check (amount > 0);
+alter table claims
+  add constraint claims_against_known check (against in ('us','partner','insurance')),
+  add constraint claims_amount_not_negative check (amount >= 0 and settled >= 0);
+alter table targets
+  add constraint targets_target_real check (revenue >= 0 and margin_pct between 0 and 100);
+alter table agent_runs
+  add constraint agent_runs_counts_real check (attempts >= 0 and checks >= 0 and ms >= 0);
+alter table vehicles
+  add constraint vehicles_status_known check (status in ('free','on trip','in workshop'));
+
+alter table messages
+  add constraint messages_leg_id_fkey foreign key (leg_id) references legs(id) deferrable initially deferred,
+  add constraint messages_enquiry_id_fkey foreign key (enquiry_id) references enquiries(id) deferrable initially deferred,
+  add constraint messages_run_id_fkey foreign key (run_id) references agent_runs(id) on delete set null deferrable initially deferred;
+alter table alerts add constraint alerts_run_id_fkey foreign key (run_id) references agent_runs(id) on delete set null deferrable initially deferred;
+
+create unique index one_enquiry_per_message on enquiries(message_id) where message_id is not null;
+create unique index one_live_quote on quotes(load_id) where status in ('ready','sent');
+create unique index one_accepted_quote on quotes(load_id) where status = 'accepted';
+create unique index one_live_invoice on invoices(load_id, kind) where kind in ('freight','advance') and status <> 'cancelled';
+create unique index one_open_match on matches(enquiry_id) where status = 'open';
+create unique index one_live_allocation_per_leg on allocations(leg_id) where leg_id is not null and status <> 'released';
+create unique index partner_bills_same_number on partner_bills(partner_id, (upper(regexp_replace(number, '\\s', '', 'g'))));
+create unique index one_payment_record on payments(coalesce(invoice_id, 0), coalesce(bill_id, 0), lower(reference), amount, paid_on) where reference <> '';
+create unique index vendors_same_name on vendors(lower(name));
+create unique index partners_same_name on partners(lower(name));
+`,
+  },
+  {
+    id: "005_indexes",
+    sql: `
+create index on agent_runs(message_id); create index on agent_runs(user_id);
+create index on alerts(branch_id); create index on alerts(message_id); create index on alerts(owner_id); create index on alerts(partner_id); create index on alerts(voyage_id); create index on alerts(run_id); create index on alerts(leg_id);
+create index on allocations(approved_by); create index on allocations(load_id); create index on allocations(proposed_by); create index on allocations(leg_id);
+create index on api_keys(created_by);
+create index on approvals(decided_by); create index on approvals(load_id); create index on approvals(requested_by);
+create index on ask_log(user_id);
+create index on bookings(client_id); create index on bookings(created_by); create index on bookings(quote_id); create index on bookings(vendor_id); create index on bookings(load_id);
+create index on charges(created_by); create index on charges(leg_id);
+create index on claims(created_by); create index on claims(load_id);
+create index on enquiries(branch_id); create index on enquiries(cargo_type_id); create index on enquiries(dest_id); create index on enquiries(origin_id); create index on enquiries(owner_id);
+create index on files(load_id); create index on files(message_id); create index on files(uploaded_by);
+create index on fuel_entries(vehicle_id);
+create index on handovers(branch_id); create index on handovers(to_user_id); create index on handovers(user_id);
+create index on history(user_id);
+create index on invoices(created_by);
+create index on legs(from_id); create index on legs(to_id);
+create index on load_checks(done_by);
+create index on load_documents(file_id); create index on load_documents(updated_by);
+create index on loads(cargo_type_id); create index on loads(client_id); create index on loads(dest_id); create index on loads(origin_id); create index on loads(preferred_vendor_id); create index on loads(supervisor_id); create index on loads(vendor_id);
+create index on maintenance(vehicle_id);
+create index on matches(decided_by); create index on matches(load_id);
+create index on messages(created_by); create index on messages(reply_to_id); create index on messages(vendor_id); create index on messages(leg_id); create index on messages(run_id);
+create index on notes(user_id);
+create index on partner_bills(created_by); create index on partner_bills(load_id);
+create index on partner_documents(partner_id);
+create index on payments(bill_id); create index on payments(created_by); create index on payments(invoice_id); create index on payments(load_id); create index on payments(partner_id); create index on payments(vendor_id);
+create index on quote_recipients(enquiry_id); create index on quote_recipients(message_id);
+create index on quotes(created_by);
+create index on rates(dest_id); create index on rates(partner_id);
+create index on tracking_events(created_by); create index on tracking_events(message_id);
+create index on user_personas(persona_id);
+create index on users(branch_id);
+create index on voyages(partner_id);
+
+create index on tracking_events(leg_id, at desc);
+create index on messages(owner_id, received_at desc);
+create index on messages(partner_id, received_at desc);
+create index on messages(branch_id, received_at desc);
+create index messages_waiting on messages(reply_by) where direction = 'in' and status = 'new';
+create index messages_to_send on messages(id) where direction = 'out' and delivery in ('waiting','sending','failed');
+create index on enquiries(vendor_id, status); drop index enquiries_vendor_id_idx;
+create index enquiries_incomplete on enquiries(id) where jsonb_array_length(missing) > 0;
+create index on invoices(vendor_id, status);
+create index alerts_open on alerts(load_id) where status <> 'resolved';
+create index on alerts(resolved_at desc);
+create index on loads(lost_reason);
+create index on loads(booked_at);
+create index on sessions(expires_at);
+create index on ask_log(created_at);
+create index on payments(paid_on);
+
+do $$ begin
+  create extension if not exists pg_trgm;
+  create index loads_words on loads using gin (ref gin_trgm_ops, title gin_trgm_ops);
+  create index enquiries_words on enquiries using gin (ref gin_trgm_ops, cargo_text gin_trgm_ops);
+  create index messages_words on messages using gin (subject gin_trgm_ops, sender_name gin_trgm_ops, body gin_trgm_ops);
+  create index bookings_words on bookings using gin (shipper_name gin_trgm_ops, (identifiers::text) gin_trgm_ops);
+  create index history_words on history using gin (summary gin_trgm_ops, actor gin_trgm_ops, reason gin_trgm_ops);
+exception when undefined_file or feature_not_supported or insufficient_privilege then
+  raise notice 'Word search works without its index, only slower: %', sqlerrm;
+end $$;
+`,
+  },
 ];

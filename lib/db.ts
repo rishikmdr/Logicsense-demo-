@@ -6,19 +6,26 @@ interface Driver {
   kind: "postgres" | "memory";
   query: Q;
   tx<T>(fn: (q: Q) => Promise<T>): Promise<T>;
-  script(sql: string): Promise<void>;
   end(): Promise<void>;
 }
 
 /** Numbers come back as numbers and dates as YYYY-MM-DD, so nothing shifts by a day between time zones. */
 const NUMERIC = 1700, INT8 = 20, DATE = 1082;
+/** "Today" in the database must be the company's day, not the server's: an invoice made at 2 am in India belongs to that day. */
+const TZ = process.env.COMPANY_TZ || "Asia/Kolkata";
+if (!/^[A-Za-z][A-Za-z0-9_+\-/]*$/.test(TZ)) throw new Error("COMPANY_TZ must be a time zone name such as Asia/Kolkata.");
+/** One lock for setting up the database, so two servers starting together take turns. */
+const SETUP_LOCK = "select pg_advisory_xact_lock(74119)";
 
 async function postgres(url: string): Promise<Driver> {
   const pg = (await import("pg")).default;
   pg.types.setTypeParser(NUMERIC, Number);
   pg.types.setTypeParser(INT8, Number);
   pg.types.setTypeParser(DATE, (v: string) => v);
-  const pool = new pg.Pool({ connectionString: url, max: Number(process.env.DATABASE_POOL ?? 10), idleTimeoutMillis: 30_000, connectionTimeoutMillis: 15_000, statement_timeout: 30_000 });
+  const pool = new pg.Pool({ connectionString: url, max: Number(process.env.DATABASE_POOL ?? 10), idleTimeoutMillis: 30_000, connectionTimeoutMillis: 15_000,
+    // Set after connecting, not while connecting, because shared connection poolers such as Neon's refuse start-up settings.
+    onConnect: (c: { query(sql: string): Promise<unknown> }) => c.query(`set timezone='${TZ}'; set jit=off; set statement_timeout='30s'; set idle_in_transaction_session_timeout='60s'`),
+  } as ConstructorParameters<typeof pg.Pool>[0]);
   pool.on("error", (e) => console.error(JSON.stringify({ level: "error", at: "db.pool", message: e.message })));
   return {
     kind: "postgres",
@@ -27,7 +34,8 @@ async function postgres(url: string): Promise<Driver> {
       const c = await pool.connect();
       let broken: Error | undefined;
       try {
-        await c.query("begin");
+        // Repeated for each transaction, because a shared pooler may hand us a connection that was set up by someone else.
+        await c.query(`begin; set local timezone='${TZ}'`);
         const out = await fn(async (sql, params) => (await c.query(sql, params as any[])).rows as any);
         await c.query("commit");
         return out;
@@ -38,7 +46,6 @@ async function postgres(url: string): Promise<Driver> {
         c.release(broken);
       }
     },
-    script: async (sql) => { await pool.query(sql); },
     end: () => pool.end(),
   };
 }
@@ -47,11 +54,11 @@ async function postgres(url: string): Promise<Driver> {
 async function memory(): Promise<Driver> {
   const { PGlite } = await import("@electric-sql/pglite");
   const db = await PGlite.create({ parsers: { [NUMERIC]: Number, [INT8]: Number, [DATE]: (v: string) => v } });
+  await db.exec(`set timezone='${TZ}'`);
   return {
     kind: "memory",
     query: async (sql, params) => (await db.query(sql, params as any[])).rows as any,
     tx: (fn) => db.transaction((t) => fn(async (sql, params) => (await t.query(sql, params as any[])).rows as any)) as any,
-    script: async (sql) => { await db.exec(sql); },
     end: () => db.close(),
   };
 }
@@ -61,29 +68,28 @@ const g = globalThis as unknown as { __logisense?: Promise<Driver> };
 async function open(): Promise<Driver> {
   const url = process.env.DATABASE_URL || process.env.POSTGRES_URL;
   const d = url ? await postgres(url) : await memory();
-  await d.tx(async (q) => {
-    // One server migrates at a time; the others wait here.
-    if (d.kind === "postgres") await q("select pg_advisory_xact_lock(74119)");
-    await q("create table if not exists schema_migrations (id text primary key, at timestamptz not null default now())");
-  });
-  for (const m of migrations) {
-    await d.tx(async (q) => {
-      if (d.kind === "postgres") await q("select pg_advisory_xact_lock(74119)");
-      if ((await q("select 1 from schema_migrations where id=$1", [m.id])).length) return;
-      if (d.kind === "postgres") await q(m.sql);
-      else for (const s of splitSql(m.sql)) await q(s);
-      await q("insert into schema_migrations(id) values ($1)", [m.id]);
+  try {
+    const step = <T>(fn: (q: Q) => Promise<T>) => d.tx(async (q) => {
+      // A large table may take minutes to change, and a second server may wait that long for its turn.
+      if (d.kind === "postgres") { await q("set local statement_timeout=0"); await q("set local idle_in_transaction_session_timeout=0"); await q(SETUP_LOCK); }
+      return fn(q);
     });
-  }
-  const { firstRun } = await import("./setup");
-  await d.tx(async (q) => {
-    if (d.kind === "postgres") await q("select pg_advisory_xact_lock(74119)");
-    await firstRun(q);
-  });
-  return d;
+    await step((q) => q("create table if not exists schema_migrations (id text primary key, at timestamptz not null default now())"));
+    for (const m of migrations) await step((q) => migrate(q, m));
+    const { firstRun } = await import("./setup");
+    await step((q) => firstRun(q));
+    return d;
+  } catch (e) { await d.end().catch(() => {}); throw e; }
+}
+/** Runs one migration unless it has run before. It shares a transaction with its own record, so it happens completely or not at all. */
+export async function migrate(q: Q, m: { id: string; sql: string }): Promise<boolean> {
+  if ((await q("select 1 from schema_migrations where id=$1", [m.id])).length) return false;
+  for (const s of splitSql(m.sql)) await q(s);
+  await q("insert into schema_migrations(id) values ($1)", [m.id]);
+  return true;
 }
 
-/** PGlite runs one statement per query, so split on semicolons outside $$ bodies and quotes. */
+/** One statement at a time, because PGlite accepts no more than that per query: split on semicolons outside $$ bodies and quotes. */
 export function splitSql(sql: string): string[] {
   const out: string[] = [];
   let cur = "", dollar = false, quote = false;
@@ -103,4 +109,4 @@ export function db(): Promise<Driver> {
 }
 export const query: Q = async (sql, params) => (await db()).query(sql, params);
 export async function tx<T>(fn: (q: Q) => Promise<T>): Promise<T> { return (await db()).tx(fn); }
-export async function closeDb() { const d = await g.__logisense; g.__logisense = undefined; await d?.end(); }
+export async function closeDb() { const d = await g.__logisense?.catch(() => undefined); g.__logisense = undefined; await d?.end(); }

@@ -8,3 +8,4 @@ next-env.d.ts
 /qa-output
 /data
 .next-*
+AGENTS.md

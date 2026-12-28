@@ -1,0 +1,13 @@
+# Only what the build needs goes in. Secrets, tests and local files stay out.
+*
+!app
+!components
+!lib
+!public
+!scripts/docker-*
+!instrumentation.ts
+!next.config.ts
+!package.json
+!package-lock.json
+!tsconfig.json
+**/.DS_Store

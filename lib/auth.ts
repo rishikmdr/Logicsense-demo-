@@ -2,7 +2,7 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypt
 import { cookies } from "next/headers";
 import { query } from "./db";
 import { Problem, type User } from "./core";
-import type { Row } from "./db";
+import type { Q, Row } from "./db";
 import { checkPassword } from "./password";
 export { checkPassword, hashPassword, passwordProblem } from "./password";
 
@@ -18,15 +18,15 @@ async function withPersonas(u: Row): Promise<User> {
   return { id: u.id, name: u.name, email: u.email, branch_id: u.branch_id, branch: u.branch, personas: ps.map((p) => p.name), permissions: [...new Set(ps.flatMap((p) => p.permissions as string[]))], home: ps[0]?.home ?? "loads", must_change_password: u.must_change_password };
 }
 
+const TRIES = 8;
 const FAKE = "00".repeat(16) + ":" + "00".repeat(64);
 export async function signIn(email: string, password: string, agent: string) {
   const [u] = await query("select * from users where email=$1", [email.trim().toLowerCase()]);
-  if (u?.locked_until && new Date(u.locked_until) > new Date()) throw new Problem("Too many wrong passwords. Try again in 15 minutes, or ask an administrator to reset it.", 429);
+  // Each try is counted before the password is checked, so many tries at the same moment can't slip past the limit.
+  if (u && !(await query(`update users set failed_logins=case when locked_until is null then failed_logins+1 else 1 end, locked_until=case when locked_until is null and failed_logins+1>=${TRIES} then now()+interval '15 minutes' end where id=$1 and (locked_until is null or locked_until<=now()) returning id`, [u.id])).length)
+    throw new Problem("Too many wrong passwords. Try again in 15 minutes, or ask an administrator to reset it.", 429);
   const ok = await checkPassword(password, u?.password_hash ?? FAKE);
-  if (!u || !u.active || !ok) {
-    if (u) await query("update users set failed_logins=failed_logins+1, locked_until=case when failed_logins+1>=8 then now()+interval '15 minutes' else locked_until end where id=$1", [u.id]);
-    throw new Problem("That email and password don't match.", 401);
-  }
+  if (!u || !u.active || !ok) throw new Problem("That email and password don't match.", 401);
   await startSession(u.id, agent);
   return (await userById(u.id))!;
 }
@@ -52,10 +52,15 @@ export async function signOut() {
   if (t) await query("delete from sessions where token_hash=$1", [sha(t)]);
   jar.delete(COOKIE);
 }
+/** After a password change, sessions on other devices end and this one goes on. */
+export async function endOtherSessions(q: Q, userId: number) {
+  const t = await cookies().then((c) => c.get(COOKIE)?.value, () => undefined);
+  await q("delete from sessions where user_id=$1 and token_hash<>$2", [userId, t ? sha(t) : ""]);
+}
 export async function currentUser(): Promise<User | null> {
   const t = (await cookies()).get(COOKIE)?.value;
   if (!t) return null;
-  if (inMemory()) { const [id, exp, mac] = t.split("."), want = sign(`${id}.${exp}`); return mac && mac.length === want.length && timingSafeEqual(Buffer.from(mac), Buffer.from(want)) && +exp > Date.now() ? userById(+id) : null; }
+  if (inMemory()) { const [id, exp, mac] = t.split("."), want = sign(`${id}.${exp}`); const a = Buffer.from(mac ?? ""), b = Buffer.from(want); return a.length === b.length && timingSafeEqual(a, b) && +exp > Date.now() ? userById(+id) : null; }
   const [s] = await query("select user_id from sessions where token_hash=$1 and expires_at>now()", [sha(t)]);
   return s ? userById(s.user_id) : null;
 }

@@ -3,10 +3,10 @@ import { query, type Q, type Row } from "../db";
 import { aiConnected, last, MODEL } from "../ai/claude";
 import { TEAM } from "../ai/team";
 import { shipStatus } from "../connect/ships";
-import { outside } from "../connect/send";
+import { channelStatus, outside } from "../connect/send";
 import { settings } from "../work/pricing";
 import { PERMISSIONS } from "../permissions";
-import { like, num } from "./work";
+import { like, num, seesBills } from "./work";
 
 /* ---------------------------------- My day ---------------------------------- */
 view("day", ["load.view", "load.view_all", "inbox.view"], async (u) => {
@@ -27,11 +27,11 @@ view("day", ["load.view", "load.view_all", "inbox.view"], async (u) => {
 /* ---------------------------------- Handover ---------------------------------- */
 /** What the next person needs, gathered from the work itself so nothing is forgotten. */
 export async function handoverDraft(q: Q, u: User): Promise<Row> {
-  const [messages, loads, alerts, quotes] = await Promise.all([
-    q("select id, sender_name name, subject, reply_by from messages where direction='in' and status='new' and (owner_id=$1 or (owner_id is null and branch_id is not distinct from $2)) order by reply_by limit 30", [u.id, u.branch_id]),
-    q("select id, ref, title, stage from loads where (owner_id=$1 or supervisor_id=$1) and stage in ('booked','planned','moving') order by array_position(array['moving','planned','booked'], stage), id desc limit 30", [u.id]),
-    q("select a.id, a.title, a.severity, a.load_id from alerts a left join loads l on l.id=a.load_id where a.status<>'resolved' and a.area<>'money' and (a.owner_id=$1 or l.owner_id=$1 or l.supervisor_id=$1) order by array_position(array['critical','serious','warning','info'], a.severity) limit 30", [u.id]),
-    q("select l.id, l.ref, q.ref quote_ref, q.valid_until from quotes q join loads l on l.id=q.load_id where q.status='sent' and l.stage='quoted' and l.owner_id=$1 order by q.valid_until limit 30", [u.id])]);
+  // One after the other, because this also runs inside a transaction, which can only do one thing at a time.
+  const messages = await q("select id, sender_name name, subject, reply_by from messages where direction='in' and status='new' and (owner_id=$1 or (owner_id is null and branch_id is not distinct from $2)) order by reply_by limit 30", [u.id, u.branch_id]);
+  const loads = await q("select id, ref, title, stage from loads where (owner_id=$1 or supervisor_id=$1) and stage in ('booked','planned','moving') order by array_position(array['moving','planned','booked'], stage), id desc limit 30", [u.id]);
+  const alerts = await q("select a.id, a.title, a.severity, a.load_id from alerts a left join loads l on l.id=a.load_id where a.status<>'resolved' and a.area<>'money' and (a.owner_id=$1 or l.owner_id=$1 or l.supervisor_id=$1) order by array_position(array['critical','serious','warning','info'], a.severity) limit 30", [u.id]);
+  const quotes = await q("select l.id, l.ref, q.ref quote_ref, q.valid_until from quotes q join loads l on l.id=q.load_id where q.status='sent' and l.stage='quoted' and l.owner_id=$1 order by q.valid_until limit 30", [u.id]);
   return { messages, loads, alerts, quotes };
 }
 view("handover", null, async (u) => ({ draft: await handoverDraft(query, u), rows: await query("select h.*, us.name by, t.name to_name from handovers h join users us on us.id=h.user_id left join users t on t.id=h.to_user_id where h.user_id=$1 or h.to_user_id=$1 or (h.to_user_id is null and h.branch_id is not distinct from $2) order by h.id desc limit 30", [u.id, u.branch_id]) }));
@@ -45,16 +45,17 @@ view("admin", ["admin.people", "admin.rules", "admin.setup", "admin.connections"
   if (can("admin.connections")) { out.keys = await query("select k.id, k.name, k.active, k.last_used_at, k.created_at, us.name by from api_keys k left join users us on us.id=k.created_by order by k.id desc");
     out.connections = [
       { key: "claude", name: "Claude", on: aiConnected(), ok: last.ok, message: last.message, at: last.at, detail: aiConnected() ? `Reading, comparing and answering with ${MODEL}.` : "Not connected. A simpler built-in reader does the reading and comparing until then.", needs: ["ANTHROPIC_API_KEY"] },
-      { key: "email", name: "Email", on: outside.email(), ok: true, detail: outside.email() ? "Replies and quotes are sent from your address." : "Not connected. Messages stay in LogiSense, marked as not sent.", needs: ["SMTP_URL", "EMAIL_FROM"], hook: "/api/intake/email" },
-      { key: "whatsapp", name: "WhatsApp Business", on: outside.whatsapp(), ok: true, detail: outside.whatsapp() ? "Replies are sent from your business number." : "Not connected. Paste WhatsApp messages into the inbox until then.", needs: ["WHATSAPP_TOKEN", "WHATSAPP_PHONE_ID", "WHATSAPP_APP_SECRET", "WHATSAPP_VERIFY_TOKEN"], hook: "/api/intake/whatsapp" },
+      { key: "email", name: "Email", on: outside.email(), ...channelStatus.email, detail: outside.email() ? "Replies and quotes are sent from your address." : "Not connected. Messages stay in LogiSense, marked as not sent.", needs: ["SMTP_URL", "EMAIL_FROM"], hook: "/api/intake/email" },
+      { key: "whatsapp", name: "WhatsApp Business", on: outside.whatsapp(), ...channelStatus.whatsapp, detail: outside.whatsapp() ? "Replies are sent from your business number." : "Not connected. Paste WhatsApp messages into the inbox until then.", needs: ["WHATSAPP_TOKEN", "WHATSAPP_PHONE_ID", "WHATSAPP_APP_SECRET", "WHATSAPP_VERIFY_TOKEN"], hook: "/api/intake/whatsapp" },
       { key: "ships", name: "Ship tracking (VesselFinder)", on: outside.ships(), ok: shipStatus.ok, message: shipStatus.message, at: shipStatus.at, detail: outside.ships() ? "Ships with an IMO or MMSI number show their live position." : "Not connected. Ships are shown where their timetable puts them.", needs: ["VESSELFINDER_KEY"] },
       { key: "other", name: "Anything else", on: true, ok: true, detail: "Any system can send messages into the inbox with an access key, for example a phone system or a web form.", needs: [], hook: "/api/intake/message" }]; }
   return out;
 });
-view("history", "history.view", async (_u, p) => {
+view("history", "history.view", async (u, p) => {
   const v: unknown[] = [], w = ["true"], add = (sql: string, x: unknown) => { v.push(x); w.push(sql.replaceAll("$?", `$${v.length}`)); };
+  if (!seesBills(u)) w.push("h.entity<>'bill'");
   if (p.q) add("(h.summary ilike $? or h.actor ilike $? or h.reason ilike $?)", like(p.q)); if (p.kind === "overrides") w.push("h.action in ('rule.override','approval.given','approval.refused','approval.asked')"); else if (p.kind === "admin") w.push("h.entity in ('persona','user','rule','settings','key','cargo','branch','place')"); else if (p.kind === "money") w.push("h.entity in ('invoice','bill','quote','booking','claim','rate')");
-  if (p.before) add("h.id<$?", num(p.before, 0, 9e15)); return { rows: await query(`select h.id, h.at, h.actor, h.action, h.summary, h.reason, h.load_id from history h where ${w.join(" and ")} order by h.id desc limit 100`, v) };
+  if (p.before) add("h.id<$?", num(p.before, 0, 9e15)); return { rows: await query(`select h.id, h.at, h.actor, h.action, h.summary, h.reason, h.load_id from history h where ${w.join(" and ")} order by h.id desc limit ${num(p.limit, 100, 20000)}`, v) };
 });
 view("fleet", "fleet.manage", async () => {
   const s = await settings(query); if (!s.features.fleet) return { off: true };
@@ -67,10 +68,10 @@ view("asked", "ai.ask", async (u) => query("select id, question, answer, answere
 view("agents", null, async (u, p) => {
   const all = u.permissions.includes("history.view") || u.permissions.includes("load.view_all"), s = loadScope(u, "l", 2), base = `from agent_runs r left join loads l on l.id=r.load_id left join users u on u.id=r.user_id where (r.user_id=$1 ${all ? "or true" : `or (l.id is not null and ${s.sql})`})`, params: unknown[] = all ? [u.id] : [u.id, ...s.params];
   // Questions other people asked stay private to them, unless the viewer may see the full history.
-  const mine = u.permissions.includes("history.view") ? "" : " and (r.trace not like 'ask:%' or r.user_id=$1)", one = p.load ? ` and r.load_id=${Number(p.load) || 0}` : "", which = p.agent && p.agent in TEAM ? ` and r.agent='${p.agent}'` : "", qa = ["passed", "corrected", "held"].includes(p.qa) ? ` and r.qa='${p.qa}'` : "";
+  const mine = u.permissions.includes("history.view") ? "" : " and (r.trace not like 'ask:%' or r.user_id=$1)", one = (p.load ? ` and r.load_id=${num(p.load, 0, 2e9)}` : "") + (u.permissions.includes("money.view") ? "" : " and (r.agent<>'finance' or r.user_id=$1)"), which = p.agent && Object.hasOwn(TEAM, p.agent) ? ` and r.agent='${p.agent}'` : "", qa = ["passed", "corrected", "held"].includes(p.qa) ? ` and r.qa='${p.qa}'` : "";
   const rows = await query(`select r.id, r.trace, r.agent, r.task, r.load_id, l.ref load_ref, u.name person, r.worker, r.qa, r.qa_by, r.attempts, r.checks, r.notes, r.ms, r.created_at ${base}${mine}${one}${which}${qa} order by r.id desc limit ${p.load ? 60 : 120}`, params);
   if (p.load) return { rows, team: TEAM };
-  const counts = await query(`select r.agent, count(*) n, count(*) filter (where r.qa='corrected') corrected, count(*) filter (where r.qa='held') held, count(*) filter (where r.worker='Claude') claude, max(r.created_at) last ${base}${mine} and r.created_at>now()-interval '7 days' group by r.agent`, params);
+  const counts = await query(`select r.agent, count(*) n, count(*) filter (where r.qa='corrected') corrected, count(*) filter (where r.qa='held') held, count(*) filter (where r.worker='Claude') claude, max(r.created_at) last ${base}${mine}${one} and r.created_at>now()-interval '7 days' group by r.agent`, params);
   const total = counts.reduce((a, c) => ({ n: a.n + c.n, corrected: a.corrected + c.corrected, held: a.held + c.held }), { n: 0, corrected: 0, held: 0 });
   return { connected: aiConnected(), team: Object.entries(TEAM).map(([key, t]) => ({ key, ...t, ...(key === "qa" ? { n: total.n, corrected: total.corrected, held: total.held, last: counts.map((c) => c.last).sort().at(-1) ?? null } : { n: 0, corrected: 0, held: 0, last: null, ...(counts.find((c) => c.agent === key) ?? {}) }) })), total, rows };
 });
