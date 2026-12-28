@@ -1,0 +1,456 @@
+import { z } from "zod";
+import { command, Ctx, id, MODES, optDay, optId, optNum, Problem, r2, text, today, when, type User } from "../core";
+import { query, type Q, type Row } from "../db";
+import { judge, readMessage, type Asked, type Candidate, type Judgement, type Reading, type ReadBy } from "../ai/reader";
+import { UNITS } from "../catalog";
+import { convert, qty, quantityText } from "../words";
+import { deliver } from "../connect/send";
+
+export const CHANNELS = ["email", "whatsapp", "phone", "file", "form", "sms", "other"] as const;
+const OPEN = ["enquiry", "quoted", "booked", "planned"];
+
+/* ---------------------------------- Messages ---------------------------------- */
+export interface Incoming { channel: string; account?: string; external_id?: string | null; sender_name?: string; sender_address?: string; recipient?: string; subject?: string; body: string; received_at?: Date | null; vendor_id?: number | null; branch_id?: number | null; files?: { name: string; mime: string; data: Buffer }[] }
+
+/** Every message is stored exactly as it arrived before anything else happens to it. */
+export async function storeMessage(q: Q, m: Incoming, by: User): Promise<{ id: number; repeat: boolean }> {
+  if (m.external_id) {
+    const [old] = await q("select id from messages where channel=$1 and external_id=$2", [m.channel, m.external_id]);
+    if (old) return { id: old.id, repeat: true };
+  }
+  const addr = (m.sender_address ?? "").trim().toLowerCase(), digits = addr.replace(/\D/g, "").slice(-10);
+  const [vendor] = m.vendor_id ? [{ id: m.vendor_id }] : await q("select id from vendors where status='active' and ((email<>'' and lower(email)=$1) or (length($2)=10 and right(regexp_replace(phone,'\\D','','g'),10)=$2) or lower(name)=lower($3)) limit 1", [addr, digits, m.sender_name ?? ""]);
+  const [partner] = vendor ? [] : await q("select id from partners where (email<>'' and lower(email)=$1) or (length($2)=10 and right(regexp_replace(phone,'\\D','','g'),10)=$2) or lower(name)=lower($3) limit 1", [addr, digits, m.sender_name ?? ""]);
+  const [driver] = vendor || partner || digits.length !== 10 ? [] : await q("select id, partner_id, load_id from legs where status in ('released','moving','held') and right(regexp_replace(driver_phone,'\\D','','g'),10)=$1 order by id desc limit 1", [digits]);
+  const [rule] = await q("select params from rules where key='reply_time'");
+  const [row] = await q(
+    `insert into messages(channel, account, external_id, sender_name, sender_address, recipient, subject, body, attachments, vendor_id, partner_id, load_id, leg_id, branch_id, received_at, reply_by, created_by)
+     values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,coalesce($15,now()),coalesce($15,now())+make_interval(hours=>$16),$17) returning id`,
+    [m.channel, m.account ?? "company", m.external_id ?? null, m.sender_name ?? "", m.sender_address ?? "", m.recipient ?? "", m.subject ?? "", m.body, JSON.stringify((m.files ?? []).map((f) => ({ name: f.name, size: f.data.length }))),
+      vendor?.id ?? null, partner?.id ?? driver?.partner_id ?? null, driver?.load_id ?? null, driver?.id ?? null, m.branch_id ?? by.branch_id, m.received_at ?? null, Math.round(rule?.params?.hours ?? 4), by.id || null]);
+  for (const f of m.files ?? []) await saveFile(q, f, { message_id: row.id, by: by.id || null });
+  return { id: row.id, repeat: false };
+}
+export async function saveFile(q: Q, f: { name: string; mime: string; data: Buffer }, o: { message_id?: number; load_id?: number; kind?: string; by: number | null }) {
+  const { createHash } = await import("node:crypto");
+  const [r] = await q("insert into files(name, mime, size, sha256, data, message_id, load_id, kind, uploaded_by) values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id",
+    [f.name.replace(/[\r\n"\\/]/g, "_").slice(0, 180), f.mime, f.data.length, createHash("sha256").update(f.data).digest("hex"), f.data, o.message_id ?? null, o.load_id ?? null, o.kind ?? "attachment", o.by]);
+  return r.id as number;
+}
+
+command({
+  name: "message.add", title: "Add a message", permission: "inbox.work",
+  schema: z.object({ channel: z.enum(CHANNELS), account: z.enum(["company", "personal"]).default("company"), sender_name: text(120).default(""), sender_address: text(160).default(""), subject: text(300).default(""), body: text(60_000).min(3, "Write or paste the message."), vendor_id: optId, received_at: when }),
+  async run(c, a) {
+    if (a.received_at && +a.received_at > Date.now() + 6e5) throw new Problem("The time received can't be in the future.");
+    const { id } = await storeMessage(c.q, a, c.user);
+    await c.q("update messages set owner_id=$2 where id=$1", [id, c.user.id]);
+    await c.log("message.added", "message", id, `Added a ${a.channel} message${a.sender_name ? ` from ${a.sender_name}` : ""}${a.account === "personal" ? ", forwarded from a personal account" : ""}`);
+    return { id };
+  },
+});
+command({
+  name: "message.assign", title: "Hand over a message", permission: ["inbox.assign", "inbox.work"], schema: z.object({ id, user_id: id }),
+  async run(c, a) {
+    if (a.user_id !== c.user.id) c.need("inbox.assign");
+    const m = await c.one("select * from messages where id=$1 for update", [a.id]);
+    const u = await c.one("select name from users where id=$1 and active", [a.user_id], "That person is no longer active.");
+    if (m.owner_id && m.owner_id !== c.user.id && !c.can("inbox.assign")) throw new Problem("Someone else has already taken this message.", 409);
+    await c.q("update messages set owner_id=$2 where id=$1", [a.id, a.user_id]);
+    await c.log("message.assigned", "message", a.id, `${u.name} now owns this message`);
+  },
+});
+command({
+  name: "message.set_aside", title: "Set a message aside", permission: "inbox.work", schema: z.object({ id, why: text(300).min(3, "Say why, so nobody wonders later.") }),
+  async run(c, a) {
+    const m = await c.one("select * from messages where id=$1 for update", [a.id]);
+    if (m.enquiry_id) throw new Problem("This message already has an enquiry. Close the enquiry instead.", 409);
+    await c.q("update messages set status='closed', answered_at=coalesce(answered_at, now()) where id=$1", [a.id]);
+    await closeAlert(c, `reply:${a.id}`, "Set aside");
+    await c.log("message.set_aside", "message", a.id, "Set aside: no enquiry", { reason: a.why });
+  },
+});
+command({
+  name: "message.reply", title: "Reply", permission: ["inbox.work", "track.update", "partner.manage"], schema: z.object({ id, body: text(8000).min(2, "Write a reply.") }),
+  async run(c, a) {
+    const m = await c.one("select * from messages where id=$1 for update", [a.id]);
+    const out = await writeOut(c, { channel: m.channel, to: m.sender_address, name: m.sender_name, subject: m.subject ? `Re: ${m.subject.replace(/^re:\s*/i, "")}` : "Your enquiry", body: a.body, vendor_id: m.vendor_id, partner_id: m.partner_id, load_id: m.load_id, enquiry_id: m.enquiry_id, reply_to: m.id, purpose: "reply" });
+    await c.q("update messages set answered_at=coalesce(answered_at, now()), status=case when status='new' then 'answered' else status end, owner_id=coalesce(owner_id,$2) where id=$1", [a.id, c.user.id]);
+    await closeAlert(c, `reply:${a.id}`, "Answered");
+    await c.log("message.answered", "message", a.id, `Replied to ${m.sender_name || "the sender"}`, { loadId: m.load_id });
+    return { outbox: [out] };
+  },
+  after: sendAll,
+});
+/** Store an outgoing message. It leaves only after the transaction is safely saved. */
+export async function writeOut(c: { q: Q; user: User }, o: { channel: string; to: string; name: string; subject: string; body: string; vendor_id?: number | null; partner_id?: number | null; load_id?: number | null; leg_id?: number | null; enquiry_id?: number | null; reply_to?: number | null; purpose: string }): Promise<number> {
+  const channel = ["email", "whatsapp"].includes(o.channel) ? o.channel : o.to.includes("@") ? "email" : o.to ? "whatsapp" : "phone";
+  const [r] = await c.q("insert into messages(channel, direction, sender_name, sender_address, recipient, subject, body, vendor_id, partner_id, load_id, leg_id, enquiry_id, reply_to_id, purpose, status, delivery, created_by) values ($1,'out',$2,'',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'sent','waiting',$13) returning id",
+    [channel, c.user.name, o.to, o.subject, o.body, o.vendor_id ?? null, o.partner_id ?? null, o.load_id ?? null, o.leg_id ?? null, o.enquiry_id ?? null, o.reply_to ?? null, o.purpose, c.user.id || null]);
+  return r.id;
+}
+export async function sendAll(result: { outbox?: number[] } | null) { for (const m of result?.outbox ?? []) await deliver(m); }
+export async function closeAlert(c: { q: Q }, dedupe: string, how: string) { await c.q("update alerts set status='resolved', resolution=$2, resolved_at=now() where dedupe=$1 and status<>'resolved'", [dedupe, how]); }
+
+/* ---------------------------------- Reading ---------------------------------- */
+export interface Filled { cargo_type_id: number | null; cargo_text: string; quantity: number | null; unit: string; weight_t: number | null; volume_cbm: number | null; packages: number | null; origin_id: number | null; dest_id: number | null; origin_text: string; dest_text: string; ready_on: string | null; deliver_by: string | null; mode_pref: string; target_price: number | null; target_currency: string; intent: "budget" | "firm"; heavy: boolean; answers: Row }
+export async function toFields(q: Q, r: Reading): Promise<Filled> {
+  const place = async (n: string | null) => n ? (await q("select id from locations where lower(name)=lower($1) or aliases ? lower($1) limit 1", [n.trim()]))[0]?.id ?? null : null;
+  const [type] = r.cargo_type ? await q("select * from cargo_types where name=$1", [r.cargo_type]) : [];
+  const keys = new Set((type?.questions ?? []).map((x: Row) => x.key));
+  const n = (v: number | null) => (v != null && Number.isFinite(v) && v > 0 && v < 1e9 ? r2(v) : null);
+  const iso = (v: string | null) => (v && /^\d{4}-\d{2}-\d{2}/.test(v) && !isNaN(+new Date(v.slice(0, 10))) ? v.slice(0, 10) : null);
+  return {
+    cargo_type_id: type?.id ?? null, cargo_text: r.cargo_text.slice(0, 300), quantity: n(r.quantity), unit: r.unit ?? type?.default_unit ?? "tonne", weight_t: n(r.weight_t), volume_cbm: n(r.volume_cbm), packages: n(r.packages) ? Math.round(r.packages!) : null,
+    origin_id: await place(r.origin), dest_id: await place(r.destination), origin_text: r.origin ?? "", dest_text: r.destination ?? "", ready_on: iso(r.ready_on), deliver_by: iso(r.deliver_by), mode_pref: r.mode ?? "",
+    target_price: n(r.target_price), target_currency: ["INR", "USD", "EUR", "GBP", "AED", "SGD"].includes(r.currency ?? "") ? r.currency! : "INR", intent: r.intent, heavy: r.heavy,
+    answers: Object.fromEntries(r.answers.filter((a) => keys.has(a.key) && a.value.trim()).map((a) => [a.key, a.value.slice(0, 200)])),
+  };
+}
+export async function missingFrom(q: Q, f: Partial<Filled>): Promise<string[]> {
+  const out: string[] = [];
+  const [type] = f.cargo_type_id ? await q("select questions from cargo_types where id=$1", [f.cargo_type_id]) : [];
+  if (!f.cargo_type_id) out.push("What is the cargo?");
+  if (f.quantity == null) out.push("How much is there to move?");
+  if (!f.origin_id) out.push(f.origin_text ? `Which exact place or port in ${f.origin_text}?` : "Where does it start?");
+  if (!f.dest_id) out.push(f.dest_text ? `Which exact place or port in ${f.dest_text}?` : "Where should it go?");
+  if (!f.ready_on) out.push("When is the cargo ready?");
+  for (const x of type?.questions ?? []) if (x.required && !f.answers?.[x.key]) out.push(x.label);
+  return out;
+}
+command({
+  name: "message.read", title: "Read a message", permission: "inbox.work", schema: z.object({ id }),
+  async prepare(a) {
+    const [m] = await query("select * from messages where id=$1 and direction='in'", [a.id]);
+    if (!m) throw new Problem("That message no longer exists.", 404);
+    return readMessage(m.subject, `${m.body}\n${await attachedText(a.id)}`, today());
+  },
+  async run(c, a, p: { reading: Reading; by: ReadBy }) {
+    const fields = await toFields(c.q, p.reading), missing = await missingFrom(c.q, fields);
+    const extraction = { kind: p.reading.kind, company: p.reading.company, by: p.by, fields, missing };
+    await c.q("update messages set extraction=$2, owner_id=coalesce(owner_id,$3) where id=$1", [a.id, JSON.stringify(extraction), c.user.id]);
+    return extraction;
+  },
+});
+/** Text from plain files and spreadsheets. Pictures and PDFs stay attached for a person to open. */
+export async function attachedText(messageId: number): Promise<string> {
+  const files = await query("select name, mime, data from files where message_id=$1", [messageId]);
+  const out: string[] = [];
+  for (const f of files) {
+    if (/\.(txt|csv|eml|md)$/i.test(f.name) || f.mime.startsWith("text/")) out.push(Buffer.from(f.data).toString("utf8").slice(0, 30_000));
+    else if (/\.xlsx$/i.test(f.name)) { const { sheetRows } = await import("../excel"); out.push((await sheetRows(Buffer.from(f.data)).catch(() => [])).slice(0, 200).map((r: string[]) => r.join(" | ")).join("\n")); }
+  }
+  return out.join("\n");
+}
+
+/* ---------------------------------- Enquiries ---------------------------------- */
+export const enquiryFields = {
+  vendor_id: optId, cargo_type_id: optId, cargo_text: text(300).default(""), quantity: optNum, unit: z.string().refine((u) => !!UNITS[u], "Choose a unit from the list.").default("tonne"), weight_t: optNum, volume_cbm: optNum,
+  packages: z.preprocess((v) => (v === "" || v === undefined ? null : v), z.coerce.number().int().min(0).max(1e8).nullable()), origin_id: optId, dest_id: optId, origin_text: text(120).default(""), dest_text: text(120).default(""), ready_on: optDay, deliver_by: optDay,
+  mode_pref: z.union([z.literal(""), z.enum(MODES)]).default(""), target_price: optNum, target_currency: z.enum(["INR", "USD", "EUR", "GBP", "AED", "SGD"]).default("INR"), intent: z.enum(["budget", "firm"]).default("firm"), heavy: z.boolean().default(false), answers: z.record(z.string(), z.string().max(300)).default({}),
+};
+const createSchema = z.object({ message_id: optId, vendor_name: text(120).default(""), raw_text: text(60_000).default(""), ...enquiryFields });
+type CreateArgs = z.infer<typeof createSchema>;
+const COLS = ["vendor_id", "cargo_type_id", "cargo_text", "quantity", "unit", "weight_t", "volume_cbm", "packages", "origin_id", "dest_id", "origin_text", "dest_text", "ready_on", "deliver_by", "mode_pref", "target_price", "target_currency", "intent", "heavy", "answers"] as const;
+
+async function candidates(q: Q, f: { dest_id: number | null; cargo_type_id: number | null }, exceptEnquiry = 0): Promise<{ list: Candidate[]; past: string[] }> {
+  // Claude reads full enquiries, so it sees every open load up to a sensible size. Above that, the nearest routes and cargo come first.
+  const rows = await q(
+    `select l.*, ct.name cargo_type, o.name origin, d.name destination,
+       (select jsonb_agg(jsonb_build_object('t', e.cargo_text||' '||left(e.raw_text,900), 'a', e.answers)) from (select * from enquiries where load_id=l.id and id<>$4 and status<>'withdrawn' order by id limit 6) e) texts
+     from loads l left join cargo_types ct on ct.id=l.cargo_type_id left join locations o on o.id=l.origin_id left join locations d on d.id=l.dest_id
+     where l.stage = any($1) and l.parent_id is null and l.created_at > now() - interval '120 days'
+     order by (l.dest_id is not distinct from $2)::int + (l.cargo_type_id is not distinct from $3)::int desc, l.id desc limit 150`, [OPEN, f.dest_id, f.cargo_type_id, exceptEnquiry]);
+  const past = await q(`select m.verdict, m.status, m.decision_reason, left(e.cargo_text,120) a, left(l.title,120) b from matches m join enquiries e on e.id=m.enquiry_id join loads l on l.id=m.load_id where m.status in ('same','different') and m.decided_by is not null order by m.decided_at desc limit 30`);
+  return {
+    list: rows.map((l) => ({ ref: l.ref, cargo_type: l.cargo_type, origin: l.origin, destination: l.destination, quantity: quantityText(l as any), qty_min: l.qty_confirmed ?? l.qty_min, qty_max: l.qty_confirmed ?? l.qty_max, unit: l.unit, ready_on: l.ready_on, stage: l.stage, texts: [l.cargo_text, ...(l.texts ?? []).map((t: Row) => t.t)].filter(Boolean), answers: { ...Object.assign({}, ...(l.texts ?? []).map((t: Row) => t.a)), ...l.answers } })),
+    past: past.map((p) => `"${p.a}" and "${p.b}": a person decided ${p.status}${p.decision_reason ? ` because ${p.decision_reason}` : ""}`),
+  };
+}
+async function names(q: Q, f: { cargo_type_id: number | null; origin_id: number | null; dest_id: number | null }) {
+  const [r] = await q("select (select name from cargo_types where id=$1) t, (select name from locations where id=$2) o, (select name from locations where id=$3) d", [f.cargo_type_id, f.origin_id, f.dest_id]);
+  return r;
+}
+async function think(f: any, exceptEnquiry = 0): Promise<Judgement> {
+  const n = await names(query, f), { list, past } = await candidates(query, f, exceptEnquiry);
+  const asked: Asked = { cargo_type: n.t, cargo_text: f.cargo_text, raw: f.raw_text ?? "", quantity: f.quantity, unit: f.unit, origin: n.o ?? (f.origin_text || null), destination: n.d ?? (f.dest_text || null), ready_on: f.ready_on, answers: f.answers ?? {} };
+  return judge(asked, list, past);
+}
+
+export async function insertEnquiry(c: Ctx, a: CreateArgs, readBy: string): Promise<Row> {
+  let vendor = a.vendor_id;
+  if (!vendor && a.vendor_name) {
+    const [v] = await c.q("select id from vendors where lower(name)=lower($1)", [a.vendor_name]);
+    vendor = v?.id ?? (await c.q("insert into vendors(name) values ($1) on conflict (name) do update set name=excluded.name returning id", [a.vendor_name]))[0].id;
+  }
+  if (!vendor) throw new Problem("Choose the vendor who sent this, or type a new vendor's name.");
+  if (a.ready_on && a.deliver_by && a.deliver_by < a.ready_on) throw new Problem("The delivery date is before the cargo is ready.");
+  if (a.origin_id && a.origin_id === a.dest_id) throw new Problem("The start and the destination are the same place.");
+  const f = { ...a, vendor_id: vendor }, missing = await missingFrom(c.q, f as any), ref = await c.ref("enquiry");
+  const [e] = await c.q(`insert into enquiries(ref, message_id, owner_id, branch_id, missing, raw_text, read_by, ${COLS.join(",")}) values ($1,$2,$3,$4,$5,$6,$7,${COLS.map((_, i) => `$${i + 8}`).join(",")}) returning *`,
+    [ref, a.message_id, c.user.id, c.user.branch_id, JSON.stringify(missing), a.raw_text, readBy, ...COLS.map((k) => (k === "answers" ? JSON.stringify(f.answers) : (f as any)[k]))]);
+  return e;
+}
+export async function attachToLoad(c: Ctx, e: Row, loadId: number) {
+  await c.q("update enquiries set load_id=$2, status=case when status='new' then 'matched' else status end, updated_at=now() where id=$1", [e.id, loadId]);
+  if (e.message_id) await c.q("update messages set load_id=$2 where id=$1", [e.message_id, loadId]);
+  await refreshQuantity(c, loadId);
+}
+/** The honest range: the most any one vendor said, up to the sum of all of them. Only a person can settle it. */
+export async function refreshQuantity(c: { q: Q }, loadId: number) {
+  const [l] = await c.q("select unit, qty_confirmed, weight_t, volume_cbm from loads where id=$1", [loadId]);
+  const es = await c.q("select distinct on (vendor_id) vendor_id, quantity, unit, weight_t, volume_cbm from enquiries where load_id=$1 and status<>'withdrawn' and quantity is not null order by vendor_id, id desc", [loadId]);
+  const vals = es.map((e) => convert(e.quantity, e.unit, l.unit)).filter((v): v is number => v != null);
+  if (!vals.length) return;
+  const max = Math.max(...vals), same = vals.every((v) => Math.abs(v - vals[0]) < 1e-9), sum = r2(vals.reduce((a, b) => a + b, 0));
+  // Vendors who all say the same number are most likely repeating one load, so the range starts there; it may still be a split.
+  await c.q("update loads set qty_min=$2, qty_max=$3, weight_t=coalesce(weight_t,$4), volume_cbm=coalesce(volume_cbm,$5), updated_at=now() where id=$1", [loadId, same ? vals[0] : max, vals.length === 1 ? vals[0] : same && vals.length === 2 ? vals[0] : sum, es.find((e) => e.weight_t)?.weight_t ?? null, es.find((e) => e.volume_cbm)?.volume_cbm ?? null]);
+}
+export async function newLoad(c: Ctx, e: Row): Promise<Row> {
+  const n = await names(c.q, e as any), ref = await c.ref("load");
+  const title = [e.cargo_text?.slice(0, 80) || n.t || "Cargo", [n.o ?? e.origin_text, n.d ?? e.dest_text].filter(Boolean).join(" to ")].filter(Boolean).join(", ");
+  const w = e.weight_t ?? (UNITS[e.unit]?.family === "weight" && e.quantity != null ? convert(e.quantity, e.unit, "tonne") : null), v = e.volume_cbm ?? (UNITS[e.unit]?.family === "volume" && e.quantity != null ? convert(e.quantity, e.unit, "cubic metre") : null);
+  const [l] = await c.q(`insert into loads(ref, title, cargo_type_id, cargo_text, origin_id, dest_id, qty_min, qty_max, unit, weight_t, volume_cbm, packages, ready_on, deliver_by, mode_pref, branch_id, owner_id, heavy, answers) values ($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) returning *`,
+    [ref, title, e.cargo_type_id, e.cargo_text, e.origin_id, e.dest_id, e.quantity, e.unit, w, v, e.packages, e.ready_on, e.deliver_by, e.mode_pref, e.branch_id, e.owner_id, e.heavy, JSON.stringify(e.answers ?? {})]);
+  await addPapers(c, l.id, e.cargo_type_id);
+  await attachToLoad(c, e, l.id);
+  await c.log("load.created", "load", l.id, `New load ${ref} from enquiry ${e.ref}`, { loadId: l.id });
+  return l;
+}
+export async function addPapers(c: { q: Q }, loadId: number, typeId: number | null) {
+  const [t] = await c.q("select documents, checks from cargo_types where id=$1 or (name='Anything else' and $1::int is null)", [typeId]);
+  for (const d of t?.documents ?? []) await c.q("insert into load_documents(load_id, kind, legal, phase) values ($1,$2,$3,$4) on conflict do nothing", [loadId, d.kind, d.legal, d.phase]);
+  for (const k of t?.checks ?? []) await c.q("insert into load_checks(load_id, name, phase) values ($1,$2,$3) on conflict do nothing", [loadId, k.name, k.phase]);
+}
+export async function recordJudgement(c: Ctx, e: Row, j: Judgement): Promise<Row> {
+  await c.q("update matches set status='superseded' where enquiry_id=$1 and status='open'", [e.id]);
+  const [cand] = j.load_ref ? await c.q("select id, ref, stage from loads where ref=$1", [j.load_ref]) : [];
+  const near = cand && OPEN.includes(cand.stage) && cand.id !== e.load_id ? cand : null, open = near && j.verdict !== "different";
+  const [m] = await c.q("insert into matches(enquiry_id, load_id, verdict, sureness, summary, reasons_for, reasons_against, ask, judged_by, status, escalated) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning *",
+    [e.id, near?.id ?? null, j.verdict, j.sureness, j.summary, JSON.stringify(j.reasons_for), JSON.stringify(j.reasons_against), j.ask, j.by, open ? "open" : "different", !!open && j.verdict === "unsure"]);
+  return { ...m, load_ref: near?.ref ?? null };
+}
+command({
+  name: "enquiry.create", title: "Create an enquiry", permission: "inbox.work", schema: createSchema,
+  prepare: (a) => think(a),
+  async run(c, a, j: Judgement) {
+    let readBy = "person";
+    if (a.message_id) {
+      const m = await c.one("select * from messages where id=$1 for update", [a.message_id]);
+      if (m.enquiry_id) throw new Problem("Someone has already made an enquiry from this message.", 409);
+      a.raw_text ||= `${m.subject}\n${m.body}`.trim(); readBy = m.extraction?.by ?? "person";
+    }
+    const e = await insertEnquiry(c, a, readBy);
+    if (a.message_id) {
+      await c.q("update messages set enquiry_id=$2, vendor_id=$3, status='enquiry', owner_id=coalesce(owner_id,$4) where id=$1", [a.message_id, e.id, e.vendor_id, c.user.id]);
+    }
+    // The enquiry always gets a load at once, so a quote never waits for a decision about duplicates.
+    const load = await newLoad(c, e), match = await recordJudgement(c, { ...e, load_id: load.id }, j);
+    await c.log("enquiry.created", "enquiry", e.id, `Enquiry ${e.ref} created`, { loadId: load.id, data: { judged_by: j.by, verdict: j.verdict, near: match.load_ref } });
+    return { id: e.id, ref: e.ref, load_id: load.id, load_ref: load.ref, missing: e.missing, match };
+  },
+});
+command({
+  name: "enquiry.update", title: "Update an enquiry", permission: ["inbox.work", "load.edit"], schema: z.object({ id, ...enquiryFields }),
+  async run(c, a) {
+    const e = await c.one("select * from enquiries where id=$1 for update", [a.id]);
+    if (e.load_id) await c.load(e.load_id, true);
+    if (["won", "lost", "withdrawn"].includes(e.status)) throw new Problem("This enquiry is closed.", 409);
+    if (a.ready_on && a.deliver_by && a.deliver_by < a.ready_on) throw new Problem("The delivery date is before the cargo is ready.");
+    const f = { ...a, vendor_id: a.vendor_id ?? e.vendor_id }, missing = await missingFrom(c.q, f as any);
+    await c.q(`update enquiries set missing=$2, updated_at=now(), ${COLS.map((k, i) => `${k}=$${i + 3}`).join(", ")} where id=$1`, [a.id, JSON.stringify(missing), ...COLS.map((k) => (k === "answers" ? JSON.stringify(f.answers) : (f as any)[k]))]);
+    if (e.load_id) {
+      const [{ n }] = await c.q("select count(*) n from enquiries where load_id=$1 and status<>'withdrawn'", [e.load_id]);
+      // While it is the only enquiry, the load simply follows it. Afterwards empty details are filled but nothing is overwritten.
+      const set = (k: string) => (n === 1 ? `coalesce($v, ${k})` : `coalesce(${k}, $v)`), ks = ["cargo_type_id", "origin_id", "dest_id", "ready_on", "deliver_by", "weight_t", "volume_cbm", "packages"];
+      await c.q(`update loads set updated_at=now(), ${ks.map((k, i) => `${k}=${set(k).replace("$v", `$${i + 2}`)}`).join(", ")} where id=$1 and stage in ('enquiry','quoted')`, [e.load_id, ...ks.map((k) => (f as any)[k])]);
+      if (n === 1) await c.q("update loads set unit=$2, qty_min=$3, qty_max=$3, answers=$4, heavy=$5, cargo_text=$6 where id=$1 and stage='enquiry'", [e.load_id, a.unit, a.quantity, JSON.stringify(a.answers), a.heavy, a.cargo_text]); else await refreshQuantity(c, e.load_id);
+      if (f.cargo_type_id && f.cargo_type_id !== e.cargo_type_id && n === 1) { await c.q("delete from load_documents where load_id=$1 and status='missing'", [e.load_id]); await c.q("delete from load_checks where load_id=$1 and not done", [e.load_id]); await addPapers(c, e.load_id, f.cargo_type_id); }
+    }
+    await c.log("enquiry.updated", "enquiry", a.id, `Updated enquiry ${e.ref}`, { loadId: e.load_id });
+    return { missing };
+  },
+});
+command({
+  name: "enquiry.compare", title: "Check again for the same load", permission: ["inbox.work", "match.confirm", "match.settle"], schema: z.object({ id }),
+  async prepare(a) { const [e] = await query("select * from enquiries where id=$1", [a.id]); if (!e) throw new Problem("That enquiry no longer exists.", 404); return think(e, e.id); },
+  async run(c, a, j: Judgement) {
+    const e = await c.one("select * from enquiries where id=$1 for update", [a.id]);
+    if (j.load_ref) { const [l] = await c.q("select ref from loads where id=$1", [e.load_id]); if (l?.ref === j.load_ref) return { already: true, summary: "Still closest to the load it is already in." }; }
+    return recordJudgement(c, e, j);
+  },
+});
+command({
+  name: "enquiry.ask", title: "Ask for missing details", permission: "inbox.work", schema: z.object({ id, body: text(4000).min(5) }),
+  async run(c, a) {
+    const e = await c.one("select e.*, v.name vendor, v.email, v.phone, m.channel, m.sender_address, m.subject from enquiries e left join vendors v on v.id=e.vendor_id left join messages m on m.id=e.message_id where e.id=$1", [a.id]);
+    const out = await writeOut(c, { channel: e.channel ?? "email", to: e.sender_address || e.email || e.phone || "", name: e.vendor, subject: `Your enquiry ${e.ref}`, body: a.body, vendor_id: e.vendor_id, load_id: e.load_id, enquiry_id: e.id, reply_to: e.message_id, purpose: "details" });
+    if (e.message_id) { await c.q("update messages set answered_at=coalesce(answered_at, now()) where id=$1", [e.message_id]); await closeAlert(c, `reply:${e.message_id}`, "Answered"); }
+    await c.log("enquiry.asked", "enquiry", a.id, `Asked ${e.vendor} for details`, { loadId: e.load_id });
+    return { outbox: [out] };
+  },
+  after: sendAll,
+});
+
+/* ---------------------------------- Same load or not ---------------------------------- */
+command({
+  name: "match.decide", title: "Decide on a match", permission: ["match.confirm", "match.settle"], schema: z.object({ id, decision: z.enum(["same", "different", "pass_up"]), why: text(500).default("") }),
+  async run(c, a) {
+    const m = await c.one("select m.*, e.ref enquiry_ref, e.load_id current_load, e.message_id from matches m join enquiries e on e.id=m.enquiry_id where m.id=$1 for update of m", [a.id]);
+    if (m.status !== "open") throw new Problem("Someone has already decided this one.", 409);
+    if (a.decision === "pass_up") {
+      await c.q("update matches set escalated=true where id=$1", [a.id]);
+      await c.log("match.passed_up", "match", a.id, `Passed the match for ${m.enquiry_ref} to a supervisor`, { loadId: m.load_id, reason: a.why }); return { passed: true };
+    }
+    if (m.escalated || m.verdict === "unsure") c.need("match.settle");
+    if (a.decision === "different") {
+      await c.q("update matches set status='different', decided_by=$2, decided_at=now(), decision_reason=$3 where id=$1", [a.id, c.user.id, a.why]);
+      await c.log("match.different", "match", a.id, `${m.enquiry_ref} is a separate load`, { loadId: m.current_load, reason: a.why }); return { load_id: m.current_load };
+    }
+    // Always lock the older load first so two people joining at once cannot block each other.
+    const [x, y] = [m.load_id, m.current_load].sort((p: number, q: number) => p - q); await c.load(x, true); if (y !== x) await c.load(y, true);
+    await joinLoads(c, m.current_load, m.load_id, a.why, m.enquiry_ref);
+    await c.q("update matches set status='same', decided_by=$2, decided_at=now(), decision_reason=$3 where id=$1", [a.id, c.user.id, a.why]);
+    return { load_id: m.load_id };
+  },
+});
+async function joinLoads(c: Ctx, fromId: number, toId: number, why: string, what: string) {
+  if (fromId === toId) return;
+  const [from, to] = [await c.load(fromId), await c.load(toId)];
+  if (!["enquiry", "quoted"].includes(from.stage)) throw new Problem(`Load ${from.ref} is already ${from.stage}, so it can't be joined to another. Join the other way round.`, 409);
+  if (!OPEN.includes(to.stage)) throw new Problem(`Load ${to.ref} is already ${to.stage}.`, 409);
+  const [{ n: kids }] = await c.q("select count(*) n from loads where parent_id=$1", [fromId]);
+  if (kids) throw new Problem(`Load ${from.ref} has been split into batches, so it can't be joined.`, 409);
+  await c.q("update enquiries set load_id=$2, status=case when status='new' then 'matched' else status end, updated_at=now() where load_id=$1", [fromId, toId]);
+  await c.q("update messages set load_id=$2 where load_id=$1", [fromId, toId]);
+  await c.q("update notes set load_id=$2 where load_id=$1", [fromId, toId]);
+  await c.q("update quotes set status='superseded' where load_id=$1 and status in ('ready','sent')", [fromId]);
+  await c.q("update matches set status='superseded' where status='open' and load_id=$1", [fromId]);
+  await c.q("update loads set stage='cancelled', lost_reason=$2, closed_at=now(), updated_at=now() where id=$1", [fromId, `Joined to ${to.ref}`]);
+  await c.q("update loads set origin_id=coalesce(origin_id,$2), dest_id=coalesce(dest_id,$3), cargo_type_id=coalesce(cargo_type_id,$4), ready_on=coalesce(ready_on,$5), deliver_by=coalesce(deliver_by,$6), updated_at=now() where id=$1", [toId, from.origin_id, from.dest_id, from.cargo_type_id, from.ready_on, from.deliver_by]);
+  await refreshQuantity(c, toId);
+  await c.log("load.joined", "load", toId, `${what} joined ${to.ref}: one load, more than one vendor`, { loadId: toId, reason: why });
+  await c.log("load.joined", "load", fromId, `Joined to ${to.ref}`, { loadId: fromId, reason: why });
+}
+command({
+  name: "load.join", title: "Join two loads", permission: "match.settle", schema: z.object({ from_id: id, to_ref: text(30).min(3), why: text(500).min(3, "Say why these are one load.") }),
+  async run(c, a) {
+    const to = await c.one("select id from loads where upper(ref)=upper($1)", [a.to_ref], "No load has that reference.");
+    if (to.id === a.from_id) throw new Problem("That is the same load.");
+    const [x, y] = [a.from_id, to.id].sort((p, q) => p - q); await c.load(x, true); await c.load(y, true);
+    const f = await c.load(a.from_id); await joinLoads(c, a.from_id, to.id, a.why, f.ref); return { load_id: to.id };
+  },
+});
+command({
+  name: "load.separate", title: "Separate an enquiry", permission: "match.settle", schema: z.object({ enquiry_id: id, why: text(500).min(3, "Say why this is a separate load.") }),
+  async run(c, a) {
+    const e = await c.one("select * from enquiries where id=$1 for update", [a.enquiry_id]);
+    const l = await c.load(e.load_id, true);
+    if (!["enquiry", "quoted"].includes(l.stage)) throw new Problem("This load is already booked, so its enquiries can't be separated.", 409);
+    const [{ n }] = await c.q("select count(*) n from enquiries where load_id=$1", [l.id]);
+    if (n < 2) throw new Problem("This is the only enquiry on the load.", 409);
+    const fresh = await newLoad(c, e); await refreshQuantity(c, l.id);
+    await c.q("update quote_recipients set response='declined', response_note='Moved to a separate load' where enquiry_id=$1 and response='waiting'", [e.id]);
+    await c.log("load.separated", "load", l.id, `${e.ref} moved out to its own load ${fresh.ref}`, { loadId: l.id, reason: a.why });
+    return { load_id: fresh.id, load_ref: fresh.ref };
+  },
+});
+
+/* ---------------------------------- Loads ---------------------------------- */
+command({
+  name: "load.confirm_quantity", title: "Confirm the quantity", permission: "load.edit", schema: z.object({ id, quantity: z.coerce.number().positive("Enter the real quantity.").max(1e9), how: text(300).min(3, "Say how you know, for example who confirmed it.") }),
+  async run(c, a) {
+    const l = await c.load(a.id, true);
+    if (["delivered", "invoiced", "closed", "lost", "cancelled"].includes(l.stage)) throw new Problem("This load is finished.", 409);
+    const w = UNITS[l.unit]?.family === "weight" ? convert(a.quantity, l.unit, "tonne") : l.weight_t && (l.qty_confirmed ?? l.qty_max) ? r2((l.weight_t * a.quantity) / (l.qty_confirmed ?? l.qty_max)) : l.weight_t;
+    await c.q("update loads set qty_confirmed=$2, weight_t=$3, updated_at=now() where id=$1", [a.id, a.quantity, w]);
+    await c.log("load.quantity", "load", a.id, `Quantity confirmed: ${qty(a.quantity, l.unit)}`, { loadId: a.id, reason: a.how });
+    const [q] = await c.q("select quantity from quotes where load_id=$1 and status in ('ready','sent') order by version desc limit 1", [a.id]);
+    if (q && q.quantity !== a.quantity) c.warnings.push("The current quote was for a different quantity. Make a new quote.");
+  },
+});
+command({
+  name: "load.ask_quantity", title: "Ask vendors about the quantity", permission: ["inbox.work", "load.edit"], schema: z.object({ id }),
+  async run(c, a) {
+    const l = await c.load(a.id);
+    const vs = await c.q("select distinct on (v.id) v.*, e.id enquiry_id, e.ref enquiry_ref, m.sender_address, m.channel, m.id message_id from enquiries e join vendors v on v.id=e.vendor_id left join messages m on m.id=e.message_id where e.load_id=$1 and e.status not in ('lost','withdrawn') order by v.id, e.id desc", [a.id]);
+    if (!vs.length) throw new Problem("No open enquiries on this load.");
+    const outbox: number[] = [];
+    // Each vendor is asked about their own enquiry only. Nobody learns that anyone else asked.
+    for (const v of vs) outbox.push(await writeOut(c, { channel: v.channel ?? "email", to: v.sender_address || v.email || v.phone, name: v.name, subject: `Your enquiry ${v.enquiry_ref}`, body: `Hello ${v.contact || v.name},\n\nTo give you the right price on ${v.enquiry_ref}, could you confirm the full quantity for this shipment, and whether it moves in one lot or in several?\n\nThank you,\n${c.user.name}`, vendor_id: v.id, load_id: a.id, enquiry_id: v.enquiry_id, reply_to: v.message_id, purpose: "details" }));
+    await c.log("load.asked_quantity", "load", a.id, `Asked ${vs.length} vendor${vs.length > 1 ? "s" : ""} to confirm the quantity`, { loadId: a.id });
+    return { outbox, asked: vs.length, ref: l.ref };
+  },
+  after: sendAll,
+});
+command({
+  name: "load.update", title: "Update a load", permission: "load.edit",
+  schema: z.object({ id, title: text(200).min(3), cargo_type_id: optId, cargo_text: text(300).default(""), origin_id: optId, dest_id: optId, weight_t: optNum, volume_cbm: optNum, ready_on: optDay, deliver_by: optDay, mode_pref: z.union([z.literal(""), z.enum(MODES)]).default(""), heavy: z.boolean().default(false), answers: z.record(z.string(), z.string().max(300)).default({}) }),
+  async run(c, a) {
+    const l = await c.load(a.id, true);
+    if (["delivered", "invoiced", "closed", "lost", "cancelled"].includes(l.stage)) throw new Problem("This load is finished.", 409);
+    if (a.origin_id && a.origin_id === a.dest_id) throw new Problem("The start and the destination are the same place.");
+    if (a.ready_on && a.deliver_by && a.deliver_by < a.ready_on) throw new Problem("The delivery date is before the cargo is ready.");
+    const [{ n }] = await c.q("select count(*) n from legs where load_id=$1 and status not in ('planned','cancelled')", [a.id]);
+    if (n && (a.origin_id !== l.origin_id || a.dest_id !== l.dest_id || a.cargo_type_id !== l.cargo_type_id)) throw new Problem("Cargo is already moving, so the route and cargo type can't change.", 409);
+    await c.q("update loads set title=$2, cargo_type_id=$3, cargo_text=$4, origin_id=$5, dest_id=$6, weight_t=$7, volume_cbm=$8, ready_on=$9, deliver_by=$10, mode_pref=$11, heavy=$12, answers=$13, updated_at=now() where id=$1", [a.id, a.title, a.cargo_type_id, a.cargo_text, a.origin_id, a.dest_id, a.weight_t, a.volume_cbm, a.ready_on, a.deliver_by, a.mode_pref, a.heavy, JSON.stringify(a.answers)]);
+    if (a.cargo_type_id !== l.cargo_type_id) { await c.q("delete from load_documents where load_id=$1 and status='missing'", [a.id]); await c.q("delete from load_checks where load_id=$1 and not done", [a.id]); await addPapers(c, a.id, a.cargo_type_id); }
+    await c.log("load.updated", "load", a.id, `Updated ${l.ref}`, { loadId: a.id });
+  },
+});
+command({
+  name: "load.assign", title: "Assign a load", permission: "load.assign", schema: z.object({ id, owner_id: optId, supervisor_id: optId, branch_id: optId }),
+  async run(c, a) {
+    const l = await c.load(a.id, true);
+    await c.q("update loads set owner_id=coalesce($2,owner_id), supervisor_id=coalesce($3,supervisor_id), branch_id=coalesce($4,branch_id), updated_at=now() where id=$1", [a.id, a.owner_id, a.supervisor_id, a.branch_id]);
+    const [n] = await c.q("select o.name o, s.name s from loads l left join users o on o.id=l.owner_id left join users s on s.id=l.supervisor_id where l.id=$1", [a.id]);
+    await c.log("load.assigned", "load", a.id, `${l.ref}: run by ${n.o ?? "nobody"}, supervised by ${n.s ?? "nobody"}`, { loadId: a.id });
+  },
+});
+command({
+  name: "load.split", title: "Split into batches", permission: "match.settle", schema: z.object({ id, batches: z.array(z.coerce.number().positive().max(1e9)).min(2, "Use at least two batches.").max(50) }),
+  async run(c, a) {
+    const l = await c.load(a.id, true);
+    if (!["booked", "planned"].includes(l.stage)) throw new Problem("Book the load first. Batches are made from a booked load.", 409);
+    if (l.parent_id) throw new Problem("This is already a batch of a bigger load.", 409);
+    const total = l.qty_confirmed ?? l.qty_max, sum = r2(a.batches.reduce((x, y) => x + y, 0));
+    if (total == null || Math.abs(total - sum) > 0.01) throw new Problem(`The batches add up to ${qty(sum, l.unit)}, but the load is ${total == null ? "not known" : qty(total, l.unit)}.`);
+    const [{ n }] = await c.q("select (select count(*) from loads where parent_id=$1)+(select count(*) from legs where load_id=$1 and status<>'cancelled')+(select count(*) from invoices where load_id=$1 and status<>'cancelled') n", [a.id]);
+    if (n) throw new Problem("This load already has batches, legs or invoices. Split it before planning.", 409);
+    const refs: string[] = [];
+    for (const [i, b] of a.batches.entries()) {
+      const share = b / sum, ref = `${l.ref}-${i + 1}`;
+      const [k] = await c.q("insert into loads(ref, title, cargo_type_id, cargo_text, origin_id, dest_id, qty_min, qty_max, qty_confirmed, unit, weight_t, volume_cbm, ready_on, deliver_by, mode_pref, stage, branch_id, owner_id, supervisor_id, parent_id, vendor_id, client_id, price, heavy, answers, sample, booked_at) values ($1,$2,$3,$4,$5,$6,$7,$7,$7,$8,$9,$10,$11,$12,$13,'booked',$14,$15,$16,$17,$18,$19,0,$20,$21,$22,now()) returning id",
+        [ref, `${l.title} (batch ${i + 1} of ${a.batches.length})`, l.cargo_type_id, l.cargo_text, l.origin_id, l.dest_id, b, l.unit, l.weight_t ? r2(l.weight_t * share) : null, l.volume_cbm ? r2(l.volume_cbm * share) : null, l.ready_on, l.deliver_by, l.mode_pref, l.branch_id, l.owner_id, l.supervisor_id, l.id, l.vendor_id, l.client_id, l.heavy, JSON.stringify(l.answers), l.sample]);
+      await addPapers(c, k.id, l.cargo_type_id); refs.push(ref);
+    }
+    await c.q("update loads set stage='planned', updated_at=now() where id=$1", [a.id]);
+    await c.log("load.split", "load", a.id, `Split into ${refs.length} batches: ${refs.join(", ")}. The price and invoice stay on ${l.ref}.`, { loadId: a.id });
+    return { refs };
+  },
+});
+command({
+  name: "load.end", title: "End a load", permission: "load.close", schema: z.object({ id, as: z.enum(["lost", "cancelled"]), why: text(300).min(3, "Say why. This helps you win the next one.") }),
+  async run(c, a) {
+    const l = await c.load(a.id, true);
+    if (["delivered", "invoiced", "closed", "lost", "cancelled"].includes(l.stage)) throw new Problem("This load is already finished.", 409);
+    const [{ n }] = await c.q("select count(*) n from legs where (load_id=$1 or load_id in (select id from loads where parent_id=$1)) and status in ('released','moving','held')", [a.id]);
+    if (n) throw new Problem("Cargo is moving. Finish or stop the legs first.", 409);
+    if (a.as === "lost" && !["enquiry", "quoted"].includes(l.stage)) throw new Problem("A booked load can be cancelled, not lost.", 409);
+    await c.q("update loads set stage=$2, lost_reason=$3, closed_at=now(), updated_at=now() where id=$1 or parent_id=$1", [a.id, a.as, a.why]);
+    await c.q("update enquiries set status='lost', updated_at=now() where load_id=$1 and status not in ('withdrawn')", [a.id]);
+    await c.q("update bookings set status='cancelled' where load_id=$1 and status='active'", [a.id]);
+    await c.q("update legs set status='cancelled' where status='planned' and (load_id=$1 or load_id in (select id from loads where parent_id=$1))", [a.id]);
+    await c.q("update allocations set status='released' where status<>'released' and (load_id=$1 or load_id in (select id from loads where parent_id=$1))", [a.id]);
+    await c.q("update matches set status='superseded' where status='open' and (load_id=$1 or enquiry_id in (select id from enquiries where load_id=$1))", [a.id]);
+    await c.q("update alerts set status='resolved', resolution='The load ended', resolved_at=now() where load_id=$1 and status<>'resolved'", [a.id]);
+    await c.q("update quotes set status='expired' where load_id=$1 and status in ('ready','sent')", [a.id]);
+    await c.log(`load.${a.as}`, "load", a.id, `${l.ref} ${a.as}`, { loadId: a.id, reason: a.why });
+    const [{ p }] = await c.q("select coalesce(sum(paid),0) p from invoices where load_id=$1", [a.id]);
+    if (p > 0) c.warnings.push("Money has already been received for this load. Ask accounts about a refund.");
+  },
+});
+command({
+  name: "note.add", title: "Add a note", permission: ["load.edit", "load.view", "load.view_all"], schema: z.object({ load_id: id, body: text(4000).min(1, "Write a note.") }),
+  async run(c, a) { await c.load(a.load_id); const [n] = await c.q("insert into notes(load_id, user_id, body) values ($1,$2,$3) returning id", [a.load_id, c.user.id, a.body]); return n; },
+});
