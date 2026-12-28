@@ -120,7 +120,8 @@ function itemsIn(raw: string, main: number | null, ready = false): { quantity: n
   const holds = (c: { at: number; end: number }, a: Amount) => a.at >= c.at && a.at < c.end, home = kept && bits.find((b) => holds(b, kept)), homeLine = kept && lines.find((l) => holds(l, kept));
   for (const a of all) {
     if (a === kept || a.total) continue;
-    const bit = bits.find((b) => holds(b, a)), line = lines.find((l) => holds(l, a)); if (!bit || (home && bit.at === home.at)) continue;
+    const bit = bits.find((b) => holds(b, a)), line = lines.find((l) => holds(l, a)); if (bit && /\b(?:each|every|heaviest|single|max(?:imum)?|one)\s+(?:[a-z]+\s+){0,3}(?:is |of |weighs |weight )*:?\s*$/i.test(n.slice(bit.at, a.at))) continue; // The weight of one piece is not another item.
+    if (!bit || (home && bit.at === home.at)) continue;
     const named = findCargoType(bit.text), next = /^\s*(?:of\s+)?([a-z]{3,})/i.exec(n.slice(a.end, bit.end))?.[1] ?? "", noun = !!next && !/^(from|to|ready|in|for|by|gross|net|total|each|per|weight|volume|via|available|only|approx|on|at|with|max|or|needed|required|shipment|load|loading|cargo|hai|hain|bhejna|ka|ki|ko|se|as|is|are|will|can|stackable|rate|loose|packed|both|all|best|urgent|pls|please|single|heaviest|done|today|tomorrow|now|high|cube|type|containers?|half|x|hc|total|free|general|dry|lcl|fcl)$/i.test(next);
     const other = (named && !["Full containers"].includes(named)) || noun || (homeLine && line && line.at !== homeLine.at && (findPlaces(line.text).length > 1));
     if (!other) continue;

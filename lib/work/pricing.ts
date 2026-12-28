@@ -4,7 +4,7 @@ import { cash, command, Ctx, id, inr, money, optDay, optNum, Problem, r2, text, 
 import type { Q, Row } from "../db";
 import { UNITS } from "../catalog";
 import { travelKm } from "../geo";
-import { convert, qty } from "../words";
+import { convert, qty, shortCargo } from "../words";
 import { closeAlert, measuresFor, sendAll, writeOut } from "./enquiries";
 import { marginOf, priceFor } from "./formula";
 export { marginOf, priceFor } from "./formula";
@@ -165,7 +165,7 @@ command({
       const total = a.special.find((s) => s.vendor_id === vid)?.total ?? q.total, special = Math.abs(total - q.total) >= 0.01;
       const msg = await writeOut(c, { channel: e.channel ?? "email", to: e.sender_address || e.email || e.phone, name: e.vendor, subject: `Quote ${q.ref} for ${e.ref}`, vendor_id: vid, load_id: l.id, enquiry_id: e.id, reply_to: e.mid, purpose: "quote",
         // The vendor sees their own enquiry number and nothing that hints at others.
-        body: quoteText({ contact: e.contact || e.vendor, enquiry: `your enquiry ${e.ref}`, cargo: e.cargo_text || r.t || "As described", quantity: qty(q.quantity, q.unit), route: `${r.o ?? e.origin_text} to ${r.d ?? e.dest_text}`, total: cash(total, q.currency), until: new Date(q.valid_until + "T00:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" }), by: c.user.name, company: co.name }) });
+        body: quoteText({ contact: e.contact || e.vendor, enquiry: `your enquiry ${e.ref}`, cargo: shortCargo(e.cargo_text) || r.t || "As described", quantity: qty(q.quantity, q.unit), route: `${r.o ?? e.origin_text} to ${r.d ?? e.dest_text}`, total: cash(total, q.currency), until: new Date(q.valid_until + "T00:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" }), by: c.user.name, company: co.name }) });
       await c.q("insert into quote_recipients(quote_id, vendor_id, enquiry_id, total, total_inr, special_reason, message_id, sent_at) values ($1,$2,$3,$4,$5,$6,$7,now()) on conflict (quote_id, vendor_id) do update set total=excluded.total, total_inr=excluded.total_inr, special_reason=excluded.special_reason, message_id=excluded.message_id, sent_at=now(), response='waiting'", [q.id, vid, e.id, total, r2(total * q.fx), special ? c.reason || "Approved" : "", msg]);
       await c.q("update enquiries set status='quoted', updated_at=now() where load_id=$1 and vendor_id=$2 and status in ('new','matched','quoted')", [l.id, vid]);
       if (e.mid) { await c.q("update messages set answered_at=coalesce(answered_at,now()) where id=$1", [e.mid]); await closeAlert(c, `reply:${e.mid}`, "Quoted"); }
@@ -174,7 +174,7 @@ command({
     }
     await c.q("update quotes set status='sent' where id=$1", [q.id]);
     await c.q("update loads set stage='quoted', updated_at=now() where id=$1 and stage='enquiry'", [l.id]);
-    await c.log("quote.sent", "quote", q.id, `Quote ${q.ref} sent to ${outbox.length} vendor${outbox.length > 1 ? "s" : ""}${a.special.length ? ", one with a different price" : ", same price for each"}`, { loadId: l.id, reason: c.reason });
+    await c.log("quote.sent", "quote", q.id, `Quote ${q.ref} issued to ${outbox.length} vendor${outbox.length > 1 ? "s" : ""}${a.special.length ? ", one with a different price" : ", same price for each"}`, { loadId: l.id, reason: c.reason });
     return { outbox, sent: outbox.length };
   },
   after: sendAll,
