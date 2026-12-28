@@ -118,7 +118,7 @@ describe("what can happen on the way", () => {
     } finally { await query("update settings set value='{\"fleet\":false}' where key='features'"); }
   });
   it("a second bad temperature updates the open alert instead of being lost", async () => {
-    const l = await moving({ cargo: "Medicines", unit: "tonne", answers: { temp: "2 to 8" } }), read = (temperature: number, note: string) => act(TARA, "track.add", { leg_id: l.leg, type: "condition", temperature, note });
+    const l = await moving({ cargo: "Medicines", unit: "tonne", answers: { temperature: "2 to 8" } }), read = (temperature: number, note: string) => act(TARA, "track.add", { leg_id: l.leg, type: "condition", temperature, note });
     await read(12, "Door was open"); await act(TARA, "alert.take", { id: (await one("select id from alerts where dedupe=$1", [`temp:${l.leg}`])).id }); await read(16, "Unit has stopped");
     const xs = await query("select title, detail, status, owner_id, times_seen, last_seen_at from alerts where dedupe=$1", [`temp:${l.leg}`]); expect(xs).toHaveLength(1); expect(xs[0]).toMatchObject({ detail: "Unit has stopped", status: "working", owner_id: TARA, times_seen: 2 }); expect(xs[0].title).toContain("16°C"); expect(xs[0].last_seen_at).toBeTruthy();
   });

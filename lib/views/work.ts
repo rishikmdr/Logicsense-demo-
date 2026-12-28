@@ -1,5 +1,6 @@
 import { canSeeLoad, canSeeMessage, loadScope, Problem, today, view, type User } from "../core";
 import { query, type Row } from "../db";
+import { holdRange } from "../words";
 import { checkedOptions, creditUsed, settings } from "../work/pricing";
 import { checkedVoyages, judgePartner } from "../work/moving";
 import { NO_PROOF } from "../work/money";
@@ -114,7 +115,7 @@ view("loads", ["load.view", "load.view_all"], async (u, p) => {
 export async function loadFor(u: User, id: number): Promise<Row> {
   const [l] = await query(`select l.*, c.name cargo_type, c.questions, c.tags, c.temp_min, c.temp_max, c.modes cargo_modes, o.name origin, o.country origin_country, d.name destination, d.country dest_country, v.name vendor, cl.name client, ow.name owner, su.name supervisor, b.name branch, p.ref parent_ref, pv.name preferred_vendor from loads l left join cargo_types c on c.id=l.cargo_type_id left join locations o on o.id=l.origin_id left join locations d on d.id=l.dest_id left join vendors v on v.id=l.vendor_id left join vendors pv on pv.id=l.preferred_vendor_id left join clients cl on cl.id=l.client_id left join users ow on ow.id=l.owner_id left join users su on su.id=l.supervisor_id left join branches b on b.id=l.branch_id left join loads p on p.id=l.parent_id where l.id=$1`, [id]);
   if (!l || !canSeeLoad(u, l)) throw new Problem("That load doesn't exist, or it belongs to another branch.", 404);
-  return l;
+  return Object.assign(l, holdRange(l.answers?.temperature, l.temp_min, l.temp_max));
 }
 view("load", ["load.view", "load.view_all"], async (u, p) => {
   const l = await loadFor(u, num(p.id, 0, 2e9)), root = l.parent_id ?? l.id, cost = seesCost(u), bill = seesBills(u), profit = seesProfit(u), money = can(u, "money.view");

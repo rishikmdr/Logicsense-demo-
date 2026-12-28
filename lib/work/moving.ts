@@ -6,7 +6,7 @@ import { km, type Pt } from "../geo";
 import { readUpdate, type PartnerUpdate } from "../ai/reader";
 import { checkedList, linkRun, ruleWork, TEAM, type AgentKey } from "../ai/team";
 import { closeAlert, sendAll, writeOut } from "./enquiries";
-import { qty } from "../words";
+import { holdRange, qty } from "../words";
 
 /* ---------------------------------- Partners ---------------------------------- */
 export async function partnerProblems(q: Q, partnerId: number): Promise<{ stop: string[]; checks: string[] }> {
@@ -368,7 +368,7 @@ export async function bumpParent(c: { q: Q }, l: Row) {
 const BAD = ["customs_hold", "port_wait", "border_wait", "breakdown", "damage", "delay"];
 const LABEL = Object.fromEntries(EVENT_TYPES);
 export async function recordEvent(c: { q: Q; user: User }, a: { leg_id: number; type: string; place?: string | null; lat?: number | null; lon?: number | null; eta?: Date | string | null; temperature?: number | null; note?: string; source: string; message_id?: number | null; at?: Date | null }) {
-  const [g] = await c.q("select g.*, l.ref, l.branch_id, l.cargo_type_id, l.id lid from legs g join loads l on l.id=g.load_id where g.id=$1 for update of g", [a.leg_id]);
+  const [g] = await c.q("select g.*, l.ref, l.branch_id, l.cargo_type_id, l.answers->>'temperature' hold, l.id lid from legs g join loads l on l.id=g.load_id where g.id=$1 for update of g", [a.leg_id]);
   if (!g) throw new Problem("That leg no longer exists.", 404);
   if (["done", "cancelled", "planned"].includes(g.status)) throw new Problem(g.status === "planned" ? "Release this leg before adding updates." : "This leg is finished.", 409);
   const [p] = a.place ? await c.q("select * from locations where lower(name)=lower($1) or aliases ? lower($1) limit 1", [a.place]) : [];
@@ -380,8 +380,8 @@ export async function recordEvent(c: { q: Q; user: User }, a: { leg_id: number; 
   if (BAD.includes(a.type)) await raise(c.q, { again: true, dedupe: `${a.type}:${g.id}`, area: a.type === "damage" ? "cargo" : a.type === "delay" || a.type === "breakdown" ? "movement" : "port", severity: a.type === "damage" ? "critical" : a.type === "delay" ? "warning" : "serious", title: `${g.ref}: ${LABEL[a.type].toLowerCase()}${p || a.place ? ` at ${p?.name ?? a.place}` : ""}`, detail: a.note ?? "", suggestion: a.type === "damage" ? "Ask for photos, hold the delivery papers and open a claim." : a.type === "breakdown" ? "Ask the partner for a replacement vehicle, or change the partner." : a.type === "delay" ? "Check whether the next leg still connects, then tell the vendor." : "Find out what is missing and how long the wait costs.", load_id: g.load_id, leg_id: g.id, partner_id: g.partner_id, branch_id: g.branch_id });
   if (a.type === "customs_cleared") await closeAlert(c, `customs_hold:${g.id}`, "Customs cleared");
   if (a.temperature != null && g.cargo_type_id) {
-    const [t] = await c.q("select temp_min, temp_max from cargo_types where id=$1", [g.cargo_type_id]);
-    if (t?.temp_min != null && (a.temperature < t.temp_min || a.temperature > t.temp_max)) await raise(c.q, { again: true, dedupe: `temp:${g.id}`, area: "cargo", severity: "critical", title: `${g.ref}: ${a.temperature}°C is outside ${t.temp_min} to ${t.temp_max}°C`, detail: a.note ?? "", suggestion: "Call the driver now and check the cooling unit.", load_id: g.load_id, leg_id: g.id, partner_id: g.partner_id, branch_id: g.branch_id });
+    const [kind] = await c.q("select temp_min, temp_max from cargo_types where id=$1", [g.cargo_type_id]), t = holdRange(g.hold, kind?.temp_min ?? null, kind?.temp_max ?? null);
+    if (t.temp_min != null && t.temp_max != null && (a.temperature < t.temp_min || a.temperature > t.temp_max)) await raise(c.q, { again: true, dedupe: `temp:${g.id}`, area: "cargo", severity: "critical", title: `${g.ref}: ${a.temperature}°C is outside ${t.temp_min} to ${t.temp_max}°C`, detail: a.note ?? "", suggestion: "Call the driver now and check the cooling unit.", load_id: g.load_id, leg_id: g.id, partner_id: g.partner_id, branch_id: g.branch_id });
   }
   return g;
 }

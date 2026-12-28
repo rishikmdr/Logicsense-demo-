@@ -1,5 +1,6 @@
 import { canSeeLoad, loadScope, Problem, today, view } from "../core";
 import { query, type Row } from "../db";
+import { holdRange } from "../words";
 import { timetable } from "../connect/ships";
 import { outside } from "../connect/send";
 import { checkedVoyages, sailings } from "../work/moving";
@@ -16,7 +17,7 @@ view("monitor", ["load.view", "load.view_all"], async (u) => {
   await soon(watch());
   const s = loadScope(u, "l", 1), all = u.permissions.includes("load.view_all"), money = u.permissions.includes("money.view");
   const [legs, voyages, locs, alerts, steps, enq, partners, docs] = await Promise.all([
-    query(`select g.id, g.load_id, g.seq, g.mode, g.status, g.eta, g.planned_end, g.planned_start, g.actual_start, g.last_update_at, g.lat, g.lon, g.position_source, g.vehicle_no, g.voyage_id, g.update_every_hours, g.sample, l.ref, l.title, l.deliver_by, c.name cargo_type, c.temp_min, c.temp_max, p.id partner_id, p.name partner, o.name "from", o.lat flat, o.lon flon, d.name "to", d.lat tlat, d.lon tlon, v.name voyage, br.name branch,
+    query(`select g.id, g.load_id, g.seq, g.mode, g.status, g.eta, g.planned_end, g.planned_start, g.actual_start, g.last_update_at, g.lat, g.lon, g.position_source, g.vehicle_no, g.voyage_id, g.update_every_hours, g.sample, l.ref, l.title, l.deliver_by, c.name cargo_type, l.answers->>'temperature' hold, c.temp_min, c.temp_max, p.id partner_id, p.name partner, o.name "from", o.lat flat, o.lon flon, d.name "to", d.lat tlat, d.lon tlon, v.name voyage, br.name branch,
       (select count(*) from legs x where x.load_id=g.load_id and x.status<>'cancelled') of_legs, (select t.temperature from tracking_events t where t.leg_id=g.id and t.temperature is not null order by t.at desc limit 1) temperature, (select t.type from tracking_events t where t.leg_id=g.id order by t.at desc, t.id desc limit 1) last_type, (select t.place from tracking_events t where t.leg_id=g.id and t.place<>'' order by t.at desc, t.id desc limit 1) last_place
       from legs g join loads l on l.id=g.load_id left join cargo_types c on c.id=l.cargo_type_id left join partners p on p.id=g.partner_id join locations o on o.id=g.from_id join locations d on d.id=g.to_id left join voyages v on v.id=g.voyage_id left join branches br on br.id=l.branch_id where g.status in ('moving','held') and ${s.sql} order by g.eta limit 1500`, s.params),
     all ? query("select v.*, p.name partner, (select count(*) from allocations a where a.voyage_id=v.id and a.status<>'released') loads, (select coalesce(sum(weight_t),0) from allocations a where a.voyage_id=v.id and a.status<>'released') ours from voyages v left join partners p on p.id=v.partner_id where v.status='open'") : [],
@@ -30,7 +31,7 @@ view("monitor", ["load.view", "load.view_all"], async (u) => {
   const moving: Row[] = legs.map((g) => {
     const e = estimate(g), age = g.last_update_at ? (now - +new Date(g.last_update_at)) / 36e5 : 999, known = g.lat != null && g.position_source && g.position_source !== "quiet" && age < Math.max(6, g.update_every_hours), at = known ? [g.lat, g.lon] : e.at;
     const { flat, flon, tlat, tlon, lat, lon, ...x } = g; void flat; void flon; void tlat; void tlon; void lat; void lon;
-    return { ...x, at, share: e.share, path: thin(e.path as [number, number][]), estimated: !known || g.position_source === "example", quiet_hours: Math.round(age), late_hours: g.planned_end && g.eta ? Math.max(0, Math.round((+new Date(g.eta) - +new Date(g.planned_end)) / 36e5)) : 0 };
+    return { ...x, ...holdRange(x.hold, x.temp_min, x.temp_max), at, share: e.share, path: thin(e.path as [number, number][]), estimated: !known || g.position_source === "example", quiet_hours: Math.round(age), late_hours: g.planned_end && g.eta ? Math.max(0, Math.round((+new Date(g.eta) - +new Date(g.planned_end)) / 36e5)) : 0 };
   });
   const ships = voyages.map((v) => { const t = timetable(v, by), live = v.position_source === "VesselFinder" && v.position_at && now - +new Date(v.position_at) < 24 * 36e5; return { id: v.id, name: v.name, mode: v.mode, partner: v.partner, at: live ? [v.lat, v.lon] : t.at, path: thin(t.path as [number, number][]), where: t.where, next: t.next ? { name: by.get(t.next.location_id)!.name, eta: t.next.eta } : null, loads: v.loads, free_t: Math.round((v.capacity_t - v.committed_t - v.ours) * 10) / 10, source: live ? "VesselFinder" : "timetable", position_at: v.position_at }; });
   const ports = new Map<string, Row>(); for (const g of moving) { const waiting = ["port_wait", "customs_hold", "border_wait"].includes(g.last_type) || g.status === "held"; if (!waiting) continue; const k = g.last_place || g.to, x = ports.get(k) ?? { name: k, loads: [] as Row[] }; x.loads.push({ id: g.load_id, ref: g.ref, why: g.last_type, hours: g.quiet_hours }); ports.set(k, x); }

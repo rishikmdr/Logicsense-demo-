@@ -428,3 +428,14 @@ export function convert(n: number, from: string, to: string): number | null {
   return (n * a.factor) / b.factor;
 }
 export { STAGE_LABEL };
+
+/** The temperatures a load must stay between. What was agreed for this load comes first; the cargo type's own range is only the fallback. One agreed temperature may drift 3 degrees either way. */
+export function holdRange(agreed: unknown, min: number | null, max: number | null): { temp_min: number | null; temp_max: number | null } {
+  const t = String(agreed ?? "").replace(/[−–—]/g, "-").replace(/minus\s*/gi, "-"), n = [...t.matchAll(/(?<![\d.])([-+]?)\s?(\d+(?:\.\d+)?)/g)].map((m, i, all) => {
+    // In "2-8" the dash joins two numbers. In "-18" or "-20 to -18" it is a minus sign.
+    const joins = i > 0 && m[1] === "-" && /^\s*(?:°?\s*c)?\s*$/i.test(t.slice(all[i - 1].index + all[i - 1][0].length, m.index)); return (m[1] === "-" && !joins ? -1 : 1) * Number(m[2]);
+  }).filter((x) => x >= -100 && x <= 100);
+  if (n.length === 2) return { temp_min: Math.min(...n), temp_max: Math.max(...n) };
+  if (n.length === 1) return { temp_min: n[0] - 3, temp_max: n[0] + 3 };
+  return { temp_min: min, temp_max: max };
+}
