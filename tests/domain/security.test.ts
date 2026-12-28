@@ -114,7 +114,7 @@ describe("signing in and out", () => {
     t = await enter("first pass 123"); await signOut(); const two = await enter("first pass 123"); expect(two).not.toBe(t);
     await act(JAY, "user.save", { ...(await row()), password: "second pass 123" }); expect(await again(two)).toBeNull(); await new Promise((r) => setTimeout(r, 5));
     t = await enter("second pass 123"); await act(JAY, "user.save", { ...(await row()), active: false }); await act(JAY, "user.save", { ...(await row()), active: true }); expect(await again(t)).toBeNull();
-    await new Promise((r) => setTimeout(r, 5)); t = await enter("second pass 123"); expect(await again(t.replace(/^\d+/, String(IRA)))).toBeNull();
+    await new Promise((r) => setTimeout(r, 5)); t = await enter("second pass 123"); expect(await again(t.replace(/^(\d+\.)?/, `${IRA}.`))).toBeNull();
   });
   it("an address nobody has is refused like a real one", async () => { for (let i = 0; i < 8; i++) await refused(signIn("ghost@example.com", "wrong", "t"), 401, /don't match/); await refused(signIn("ghost@example.com", "wrong", "t"), 429, /15 minutes/); });
   it("one connection can't try many people", async () => {
