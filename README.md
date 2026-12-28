@@ -150,6 +150,11 @@ npm test
 
 The tests contact nobody: email, WhatsApp and VesselFinder are fake servers on your computer. Set `TEST_DATABASE_URL` to also run them on a real Postgres database.
 
+Two larger checks use a running copy:
+
+- `npx tsx tests/qa/run.ts --build` runs a whole simulated company for two minutes: 166 people take 322 enquiries for 132 loads through to payment on a real Postgres database, and every total is checked. It needs Postgres 16 on this computer.
+- `npx tsx tests/ui/corrections.ts` clicks through the corrections a person can make, such as credit notes and a change of carrier. Add `phone` for a phone screen.
+
 | Folder | What is in it |
 |---|---|
 | `app`, `components` | Screens and web addresses |
