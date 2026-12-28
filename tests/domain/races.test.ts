@@ -24,6 +24,13 @@ describe("at the same moment", () => {
       expect((await load(l.id)).vendor_id).toBe((await one("select vendor_id v from bookings where load_id=$1 and status='active'", [l.id])).v);
     }
   });
+  it("the last batches of a split load arrive together, and the whole load is delivered", async () => {
+    for (let round = 0; round < 6; round++) {
+      const l = await booked({ quantity: 90, cost: COST }), at = await load(l.id); await act(TARA, "load.split", { id: l.id, batches: [30, 30, 30] }); const p = (await one("select id from partners where name='Garuda Roadways'")).id, legs: number[] = [];
+      for (const k of await query("select id from loads where parent_id=$1 order by id", [l.id])) { const g = await act(TARA, "leg.save", { load_id: k.id, mode: "road", partner_id: p, from_id: at.origin_id, to_id: at.dest_id, agreed_cost: 1 }); await query("update load_documents set status='verified' where load_id=$1", [k.id]); await query("update load_checks set done=true where load_id=$1", [k.id]); await act(TARA, "leg.release", { id: g.id }); legs.push(g.id); }
+      expect((await together(...legs.map((id) => () => act(TARA, "leg.finish", { id })))).won.length).toBe(3); expect((await load(l.id)).stage).toBe("delivered");
+    }
+  });
   it("two bookings can't both use the last of a vendor's credit, or the same container", async () => {
     const ls = [await quoted({ vendor: 8 }), await quoted({ vendor: 8 }), await quoted({ vendor: 8 })], used = await creditUsed((s, p) => query(s, p) as any, 8); await query("update vendors set credit_limit=$1 where id=8", [used + ls[0].total * 1.5]); expect((await times(3, (i) => act(TARA, "booking.create", booking(ls[i])))).won.length).toBe(1);
     const [a, b] = [await quoted({ vendor: 9 }), await quoted({ vendor: 10 })]; expect((await together(() => act(TARA, "booking.create", booking(a, { containers: ["RACE1234567"] })), () => act(NISHA, "booking.create", booking(b, { containers: ["RACE1234567"] })))).won.length).toBe(1);

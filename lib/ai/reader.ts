@@ -1,3 +1,4 @@
+import { createContext, Script } from "node:vm";
 import { z } from "zod";
 import { CARGO_TYPES, LOCATIONS, UNITS } from "../catalog";
 import { km } from "../geo";
@@ -71,7 +72,7 @@ export function stated(n: number, t: string): boolean {
 /** Other items in the message that the reading does not mention where a person would see them. */
 export function lostItems(r: Pick<Reading, "cargo_text" | "quantity">, t: string): string[] {
   const seen = numerals(r.cargo_text).toLowerCase(); if (/\b(\d+|several|many) (more|other|further)\b/.test(seen)) return [];
-  return itemsIn(t, r.quantity).filter((x) => (Number.isNaN(x.quantity) ? !tidy(x.text).toLowerCase().split(/\s+/).some((w) => w.length > 3 && seen.includes(w)) : !new RegExp(`(?<![\\d.])${String(x.quantity).replace(".", "\\.")}(?![\\d]|\\.\\d)`).test(seen))).map((x) => x.text);
+  return inTime(() => itemsIn(calm(t), r.quantity), []).filter((x) => (Number.isNaN(x.quantity) ? !tidy(x.text).toLowerCase().split(/\s+/).some((w) => w.length > 3 && seen.includes(w)) : !new RegExp(`(?<![\\d.])${String(x.quantity).replace(".", "\\.")}(?![\\d]|\\.\\d)`).test(seen))).map((x) => x.text);
 }
 export async function readMessage(subject: string, body: string, today: string, messageId: number | null = null, userId: number | null = null): Promise<{ reading: Reading; by: ReadBy; stamp: Stamp }> {
   const full = `${subject}\n${body}`.slice(0, 60_000), source = `Today is ${today}.\n\n<message>\n${fence(full)}\n</message>`;
@@ -93,8 +94,21 @@ export async function readMessage(subject: string, body: string, today: string, 
   return { reading: out, by: stamp.by === "Claude" ? "Claude" : "built-in reader", stamp };
 }
 
-export function readOffline(t: string, today: string = new Date().toISOString().slice(0, 10)): Reading {
-  const r = readPlainly(t, today);
+/** Junk such as a thousand digits in a row carries no meaning and is slow to search, so it is shortened. */
+export const calm = (t: string) => t.slice(0, 20_000).replace(/\d{25,}/g, (m) => m.slice(0, 24)).replace(/\S{160,}/g, (m) => m.slice(0, 160)).replace(/(\S{1,20}\s+)\1{7,}/g, "$1$1$1").replace(/[ \t]{20,}/g, " ").replace(/\n{5,}/g, "\n\n");
+const room = createContext({}), runner = new Script("job()");
+/** Reading a message by rule may take two seconds at most, whatever somebody sends. After that the message is left for a person. */
+export function inTime<T>(job: () => T, late: T, ms = 2000): T {
+  const before = room.job; room.job = job;
+  try { return runner.runInContext(room, { timeout: ms }) as T; }
+  catch (e) { if ((e as { code?: string })?.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw e; console.error(JSON.stringify({ level: "warn", at: "reader", message: "A message took too long to read and was left for a person." })); return late; }
+  finally { room.job = before; }
+}
+export function readOffline(text: string, today: string = new Date().toISOString().slice(0, 10)): Reading {
+  const t = calm(text), late: Reading = { kind: "enquiry", company: null, cargo_type: null, cargo_text: "This message could not be read by itself. Please read it and fill in the details.", quantity: null, unit: null, weight_t: null, volume_cbm: null, packages: null, origin: null, destination: null, ready_on: null, deliver_by: null, mode: null, target_price: null, currency: null, intent: "firm", heavy: false, answers: [] };
+  return inTime(() => settle(readPlainly(t, today)), late);
+}
+function settle(r: Reading): Reading {
   // Details that contradict each other are left for a person to ask about.
   if (r.origin && r.origin === r.destination) r.destination = null;
   if (r.ready_on && r.deliver_by && r.deliver_by < r.ready_on) r.deliver_by = null;
@@ -146,7 +160,8 @@ function ownWords(t: string): string {
 const MARKER = /^\s*\*?(?:\(?\d{1,2}\s?[).:-](?!\d)\s*|[-*•▪➡]\s+|(?:load|enquiry|inquiry|shipment|lot|consignment|item|movement|sector|route|rfq)\s*(?:no\.?\s*)?#?\d{1,2}\b\s*[:.)-]?)/i;
 /** A message can ask for several loads that have nothing to do with each other: other start, other destination. Each gets its own piece of text, in the sender's words, with whatever was said about all of them.
     Several goods on one route stay one load. Returns nothing when there is only one. */
-export function splitLoads(raw: string): string[] {
+export const splitLoads = (raw: string): string[] => inTime(() => splitNow(calm(raw)), []);
+function splitNow(raw: string): string[] {
   const t = unTable(ownWords(raw)), lines = t.split("\n"); if (kindOf(t) !== "enquiry") return [];
   type Seg = { text: string; q: number | null; from: string | null; to: string | null; cargo: string | null; load: boolean };
   const look = (text: string): Seg => { const n = prepare(text), all = findAmounts(dropTransport(n)).filter((a) => !a.loose && !a.total), r = findRoute(n), cargo = findCargoType(n), q = mainAmount(all, cargo)?.quantity ?? null; return { text: text.trim(), q, from: r.origin, to: r.destination, cargo, load: (q != null && (!!r.origin || !!r.destination)) || (!!cargo && !!r.origin && !!r.destination) }; };
@@ -410,7 +425,8 @@ function compare(e: Asked, l: Candidate): View | null {
   return { l, f, a, verdict, strong, near: (sameQty ? 3 : fits) + (gap === 0 ? 2 : gap != null && gap <= 3 ? 1 : 0), ask };
 }
 /** A plain comparison used when Claude is not connected. It weighs the same evidence by rule, but it cannot read meaning as Claude does, and the app says so. */
-export function judgeOffline(e: Asked, loads: Candidate[]): Judgement {
+export const judgeOffline = (e: Asked, loads: Candidate[]): Judgement => inTime(() => judgeNow({ ...e, raw: calm(e.raw) }, loads), { load_ref: null, verdict: "different", sureness: "fairly sure", summary: "The words of this enquiry could not be compared with the open loads. Please look for a match yourself.", reasons_for: [], reasons_against: [], ask: "", by: "built-in reader" }, 5000);
+function judgeNow(e: Asked, loads: Candidate[]): Judgement {
   const rank = { same: 2, unsure: 1, different: 0 }, views = loads.map((l) => compare(e, l)).filter((v): v is View => !!v).sort((x, y) => rank[y.verdict] - rank[x.verdict] || y.strong - x.strong || y.near - x.near || y.f.length - y.a.length - (x.f.length - x.a.length));
   const v = views[0];
   if (!v) return { load_ref: null, verdict: "different", sureness: "fairly sure", summary: "No open load has this cargo and destination, so it looks like a new load.", reasons_for: [], reasons_against: [], ask: "", by: "built-in reader" };
@@ -456,7 +472,8 @@ export async function readUpdate(t: string, today: string, o: { message_id?: num
   });
   return { ...out, by: stamp.by === "Claude" ? "Claude" : "built-in reader", stamp };
 }
-export function updateOffline(raw: string, today: string = new Date().toISOString().slice(0, 10)): z.infer<typeof UpdateSchema> {
+export const updateOffline = (raw: string, today: string = new Date().toISOString().slice(0, 10)): z.infer<typeof UpdateSchema> => inTime(() => updateNow(calm(raw), today), { type: "note", place: null, eta: null, temperature: null, problem: false, summary: raw.trim().slice(0, 200) });
+function updateNow(raw: string, today: string): z.infer<typeof UpdateSchema> {
   const t = numerals(parts(raw).own || raw), type0: z.infer<typeof UpdateSchema>["type"] = "note";
   // "Not damaged" and "no breakdown now" say that nothing is wrong. "Not yet delivered" says it is late.
   const late = /\b(?:not|yet to|could not|couldn't|unable to)\b[^.,]{0,14}\b(?:deliver\w*|unload\w*|reach\w*|arriv\w*|depart\w*|load\w*|be delivered)\b|\bnahi (?:pahunch\w*|hua|hui)\b/i.test(t);

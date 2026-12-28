@@ -367,6 +367,8 @@ export async function deliverIfDone(c: Ctx, loadId: number) {
 }
 export async function bumpParent(c: { q: Q }, l: Row) {
   if (!l.parent_id) return;
+  // Batches that arrive at the same moment take turns here, so the last one sees all the others.
+  await c.q("select 1 from loads where id=$1 for update", [l.parent_id]);
   const [k] = await c.q("select count(*) n, count(*) filter (where stage in ('delivered','invoiced','closed')) d, count(*) filter (where stage='moving') m from loads where parent_id=$1 and stage<>'cancelled'", [l.parent_id]);
   if (k.n && k.d === k.n) await c.q("update loads set stage='delivered', delivered_at=now(), updated_at=now() where id=$1 and stage in ('planned','moving')", [l.parent_id]); else if (k.m || k.d) await c.q("update loads set stage='moving', updated_at=now() where id=$1 and stage='planned'", [l.parent_id]);
 }
@@ -463,6 +465,7 @@ command({
     if (back) {
       // The cargo is where this leg started. It waits for a new plan, or for the load to be cancelled.
       await c.q("update loads set stage='planned', updated_at=now() where id=$1 and stage='moving' and not exists (select 1 from legs where load_id=$1 and (status in ('released','moving','held') or (status='done' and outcome<>'returned')))", [l.id]);
+      if (l.parent_id) await c.q("select 1 from loads where id=$1 for update", [l.parent_id]);
       if (l.parent_id) await c.q("update loads p set stage='planned', updated_at=now() where id=$1 and stage='moving' and not exists (select 1 from loads k where k.parent_id=p.id and k.stage not in ('booked','planned','cancelled'))", [l.parent_id]);
       c.warnings.push(`The cargo is back in ${d.name}. Add a new leg to send it again, or end the load.`);
     }

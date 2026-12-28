@@ -153,6 +153,7 @@ The tests contact nobody: email, WhatsApp and VesselFinder are fake servers on y
 Two larger checks use a running copy:
 
 - `npx tsx tests/qa/run.ts --build` runs a whole simulated company for two minutes: 166 people take 322 enquiries for 132 loads through to payment on a real Postgres database, and every total is checked. It needs Postgres 16 on this computer.
+- `npx tsx tests/ui/browsers.ts <driver address> <firefox|webkit> <folder> [phone]` opens every menu page and does one job in Firefox (geckodriver) or in Safari's engine (WebKitWebDriver).
 - `npx tsx tests/ui/corrections.ts` clicks through the corrections a person can make, such as credit notes and a change of carrier. Add `phone` for a phone screen.
 
 | Folder | What is in it |
@@ -164,3 +165,7 @@ Two larger checks use a running copy:
 | `lib/connect` | Email, WhatsApp and ship positions |
 | `lib/demo.ts` | The example company |
 | `scripts` | Docker start, reset and helpers |
+
+## The map
+
+The borders in `lib/map` are Natural Earth's public domain map in its India version (`ne_10m_admin_0_countries_ind`), made simpler so it loads fast.

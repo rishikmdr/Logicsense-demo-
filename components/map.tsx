@@ -27,11 +27,12 @@ type XY = [number, number];
 const spot = (p: [number, number]) => project([p[1], p[0]]) as XY;
 interface Country { path: Path2D; box: [number, number, number, number]; name: string; mid: XY; wide: number }
 const shapes: Record<string, Promise<Country[]>> = {};
-const load = (detail: "110m" | "50m") => (shapes[detail] ??= Promise.all([detail === "110m" ? import("world-atlas/countries-110m.json") : import("world-atlas/countries-50m.json"), import("topojson-client")]).then(([w, t]) => {
+/** Borders are Natural Earth's map as India draws it, so Jammu, Kashmir, Ladakh and Arunachal Pradesh are inside India. */
+const load = (detail: "110m" | "50m") => (shapes[detail] ??= Promise.all([detail === "110m" ? import("@/lib/map/world-small.json") : import("@/lib/map/world.json"), import("topojson-client")]).then(([w, t]) => {
   const x = (w as any).default ?? w, p = geoPath(project), all = (t.feature(x, x.objects.countries) as any).features.filter((f: any) => f.properties.name !== "Antarctica") as any[];
   return all.map((f) => {
     const [[a, b], [c, d]] = p.bounds(f), parts = f.geometry.type === "MultiPolygon" ? f.geometry.coordinates.map((k: any) => ({ type: "Polygon", coordinates: k })) : [f.geometry], main = parts.reduce((m: any, k: any) => (p.area(k) > p.area(m) ? k : m)), [[e], [g]] = p.bounds(main);
-    return { path: new Path2D(p(f) ?? ""), box: [a, b, c, d], name: f.properties.name === "Siachen Glacier" ? "" : f.properties.name, mid: p.centroid(main) as XY, wide: g - e } as Country;
+    return { path: new Path2D(p(f) ?? ""), box: [a, b, c, d], name: f.properties.name, mid: p.centroid(main) as XY, wide: g - e } as Country;
   });
 }).catch((e) => { delete shapes[detail]; throw e; }));
 /** One line, broken where it crosses the edge of the map in the Pacific. */

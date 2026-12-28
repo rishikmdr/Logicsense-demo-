@@ -53,3 +53,10 @@ describe("partner updates", () => {
   it("reads the updates used for tuning", () => { const r = scoreUpdates(UPDATES); say(`Partner updates used for tuning (${UPDATES.length})`, r.by); expect(UPDATES.length).toBeGreaterThanOrEqual(40); expect(percent(r.by.type)).toBeGreaterThanOrEqual(90); });
   it("reads the held-out updates", () => { const r = scoreUpdates(UPDATES_HELD_OUT); say(`Held-out partner updates (${UPDATES_HELD_OUT.length})`, r.by); if (r.wrong.length) console.log(r.wrong.join("\n")); expect(percent(r.by.type)).toBeGreaterThanOrEqual(75); });
 });
+describe("junk made to slow the reader down", () => {
+  it.each([["digits", "1"], ["letters", "a"], ["spaced digits", "1 "], ["amounts", "20 mt "], ["mixed", "5 kg from 1 x "]])("%s are read in a moment", async (_, piece) => {
+    const R = await import("../../lib/ai/reader"), t = piece.repeat(60_000).slice(0, 60_000), at = performance.now(); R.readOffline(t, "2026-12-28"); R.splitLoads(t); R.updateOffline(t); R.lostItems({ cargo_text: "", quantity: null }, t); expect(performance.now() - at).toBeLessThan(4000);
+  });
+  it("work that never ends is stopped, and a person is asked instead", async () => { const { inTime } = await import("../../lib/ai/reader"); expect(inTime(() => { for (;;); }, "left for a person", 50)).toBe("left for a person"); expect(() => inTime(() => { throw new Error("real fault"); }, "")).toThrow("real fault"); });
+  it("a normal enquiry is still found around the junk", async () => { const { readOffline } = await import("../../lib/ai/reader"); expect(readOffline(`Quote for 20 MT steel coils from Mumbai to Dar es Salaam\n${"9".repeat(5000)}`, "2026-12-28")).toMatchObject({ quantity: 20, unit: "tonne", destination: "Dar es Salaam" }); });
+});
