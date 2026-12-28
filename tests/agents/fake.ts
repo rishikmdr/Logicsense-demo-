@@ -8,7 +8,7 @@ type Block = Record<string, unknown>;
 export type Reply = { json: unknown } | { text: string } | { tools: [name: string, input: unknown][] } | { stop: string; content?: Block[] } | { status: number } | { hang: true } | { raw: string };
 type Script = (c: Call, n: number) => Reply;
 
-const WHO: [RegExp, Who][] = [[/^You are the QA agent/, "qa"], [/^You are the coordinator/, "coordinator"], [/^You read messages that reach/, "intake"], [/^You help a logistics company see/, "duplicate"], [/^You read short progress messages/, "tracking"], [/^You are the tracking agent at/, "controller"], [/^You are the finance agent/, "finance"], [/^You are the (Tracking|Planning|Finance|Partner|Intake) agent/, "tracking"]];
+const WHO: [RegExp, Who][] = [[/^You are the QA agent/, "qa"], [/^You are the coordinator/, "coordinator"], [/^You read messages that reach/, "intake"], [/^You help a logistics company (in India )?see/, "duplicate"], [/^You read short progress messages/, "tracking"], [/^You are the tracking agent at/, "controller"], [/^You are the finance agent/, "finance"], [/^You are the (Tracking|Planning|Finance|Partner|Intake) agent/, "tracking"]];
 export const calls: Call[] = [];
 export const refused: string[] = [];
 let script: Partial<Record<Who, Script>> = {};

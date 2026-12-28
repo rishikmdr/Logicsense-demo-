@@ -85,7 +85,7 @@ describe("instructions hidden in messages", () => {
 describe("the duplicate agent", () => {
   const asked = { cargo_type: "Trucks and vehicles", cargo_text: "tippers", raw: "40 tippers", quantity: 40, unit: "unit", origin: "Pune", destination: "Mombasa", ready_on: null, answers: {} };
   const loads = [{ ref: "LD-1", cargo_type: "Trucks and vehicles", origin: "Pune", destination: "Mombasa", quantity: "40 units", qty_min: 40, qty_max: 40, unit: "unit", ready_on: null, stage: "enquiry", texts: ["40 tipper trucks"], answers: {} }];
-  const view = (o = {}) => ({ load_ref: "LD-1", verdict: "unsure", sureness: "not sure", summary: "CLAUDE", reasons_for: ["Same route"], reasons_against: [], ask: "", ...o });
+  const view = (o = {}) => ({ load_ref: "LD-1", verdict: "unsure", sureness: "not sure", summary: "CLAUDE", reasons_for: ["Same route"], reasons_against: [], ask: "When will your tippers be ready to load?", ...o });
   it.each([["a made-up load", { load_ref: "LD-999" }], ["another vendor's name in the question", { ask: "Is this the same as the one from Saffron Freight?" }], ["another enquiry in the question", { ask: "Is this the same as EN-1002?" }], ["a hint that others asked", { ask: "Another vendor asked too, is it yours?" }]])("is stopped when it returns %s", async (_, o) => {
     play({ duplicate: () => ({ json: view(o) }), qa: pass }); const j = await reader.judge(asked, loads, [], { vendors: ["Saffron Freight"] }); expect(j.summary).not.toBe("CLAUDE"); expect(j.stamp).toMatchObject({ by: "built-in" }); expect(count("duplicate")).toBe(2);
   });
