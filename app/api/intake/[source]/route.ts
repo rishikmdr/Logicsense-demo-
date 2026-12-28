@@ -10,7 +10,7 @@ import { CHANNELS, storeMessage } from "@/lib/work/enquiries";
 const same = (a: string, b: string) => { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && timingSafeEqual(x, y); };
 async function key(req: Request) {
   const k = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "") || req.headers.get("x-api-key") || "", [r] = k ? await query("update api_keys set last_used_at=now() where key_hash=$1 and active returning name", [sha(k)]) : [];
-  if (!r) throw new Problem("The access key is missing or no longer valid.", 401); if (tooOften(`key:${sha(k)}`, 120, 1)) throw new Problem("Too many messages at once. Wait a minute and send the rest.", 429); return r.name as string;
+  if (!r) throw new Problem("The access key is missing or no longer valid.", 401); if (tooOften(`key:${sha(k)}`, Number(process.env.INTAKE_PER_MINUTE) || 1200, 1)) throw new Problem("Too many messages at once. Wait a minute and send the rest.", 429); return r.name as string;
 }
 const shape = z.object({ id: z.string().max(300).nullish(), channel: z.enum(CHANNELS).default("other"), account: z.enum(["company", "personal"]).default("company"), from_name: z.string().max(200).default(""), from: z.string().max(300).default(""), to: z.string().max(300).default(""), subject: z.string().max(500).default(""), text: z.string().min(1).max(100_000), received_at: z.coerce.date().nullish(), files: z.array(z.object({ name: z.string().min(1).max(200), type: z.string().max(120).default("application/octet-stream"), base64: z.string().max(6_000_000) })).max(10).default([]) });
 /** Where outside messages arrive: any system with a key, an email forwarder, and WhatsApp. The same message sent twice is stored once. */

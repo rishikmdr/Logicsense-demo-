@@ -341,6 +341,7 @@ command({
     if (prev) throw new Problem(`Leg ${prev.seq} is not finished yet.`, 409);
     if (g.voyage_id) { const [x] = await c.q("select status from allocations where leg_id=$1 and status<>'released'", [a.id]); if (x?.status === "proposed") throw new Problem("The shared space has not been approved yet.", 409); }
     await dispatchProblems(c, g, l); await c.enforce(l.id);
+    if (g.planned_start && +new Date(g.planned_start) - Date.now() > 36 * 36e5) c.warnings.push(`This leg was planned to leave ${Math.round((+new Date(g.planned_start) - Date.now()) / 864e5)} days from now. Check with the partner that the cargo has really left.`);
     await c.q("update legs set status='moving', actual_start=now(), last_update_at=now(), eta=greatest(eta, now()+(coalesce(planned_end,now()+interval '1 day')-coalesce(planned_start,now()))), vehicle_no=coalesce(nullif($2,''),vehicle_no), driver_name=coalesce(nullif($3,''),driver_name), driver_phone=coalesce(nullif($4,''),driver_phone) where id=$1", [a.id, a.vehicle_no, a.driver_name, a.driver_phone]);
     if (g.vehicle_id) await c.q("update vehicles set status='on trip' where id=$1", [g.vehicle_id]);
     const [o] = await c.q("select name, lat, lon from locations where id=$1", [g.from_id]);
@@ -413,7 +414,7 @@ export async function raise(q: Q, a: { dedupe: string; area: string; severity: s
 const TYPES = EVENT_TYPES.map((e) => e[0]).filter((t) => t !== "delivered") as [string, ...string[]];
 command({
   name: "track.add", title: "Add an update", permission: "track.update", schema: z.object({ leg_id: id, type: z.enum(TYPES), place: text(120).default(""), lat: z.coerce.number().min(-90).max(90).nullish(), lon: z.coerce.number().min(-180).max(180).nullish(), eta: when, temperature: z.preprocess((v) => (v === "" || v === undefined ? null : v), z.coerce.number().min(-100).max(100).nullable()), note: text(1000).default("") }),
-  async run(c, a) { const { load_id } = await c.one("select load_id from legs where id=$1", [a.leg_id]); const l = await c.load(load_id, true); await recordEvent(c, { ...a, source: "person" }); await c.log("track.update", "leg", a.leg_id, `${l.ref}: ${LABEL[a.type].toLowerCase()}${a.place ? ` at ${a.place}` : ""}`, { loadId: l.id }); },
+  async run(c, a) { const { load_id } = await c.one("select load_id from legs where id=$1", [a.leg_id]); const l = await c.load(load_id, true); await recordEvent(c, { ...a, source: "person" }); if (a.place && a.lat == null && !(await c.q("select 1 from locations where lower(name)=lower($1) or aliases ? lower($1) limit 1", [a.place])).length) c.warnings.push(`Saved, but ${a.place} is not in the list of places, so the map can't show it. An administrator can add it in Settings.`); await c.log("track.update", "leg", a.leg_id, `${l.ref}: ${LABEL[a.type].toLowerCase()}${a.place ? ` at ${a.place}` : ""}`, { loadId: l.id }); },
 });
 command({
   name: "track.read", title: "Read a partner's message", permission: "track.update", schema: z.object({ leg_id: id, body: text(4000).min(3, "Paste the message."), message_id: optId }),
@@ -488,6 +489,7 @@ command({
     if (!a.partner_id === !a.vehicle_id) throw new Problem("Choose who carries it from here."); if (a.partner_id && a.partner_id === g.partner_id) throw new Problem(`${g.partner} already carries it. Choose someone else.`);
     if (a.at_id === g.to_id) throw new Problem("The cargo is already at the end of this leg. Finish the leg instead.");
     const at = await c.one("select * from locations where id=$1", [a.at_id]); let who: string, own: Row | null = null;
+    if (g.mode === "sea" && at.kind !== "port") throw new Problem(`${at.name} is not a port, so a ship can't hand over there. Choose the port where the cargo is.`);
     if (a.partner_id) { const p = await c.one("select * from partners where id=$1", [a.partner_id]); if (!(p.kinds as string[]).includes(g.mode)) throw new Problem(`${p.name} does not carry cargo by ${g.mode}.`); who = p.name; await carrierChecks(c, p.id); await c.enforce(l.id); }
     else { if (g.mode !== "road") throw new Problem("Your own vehicles travel by road."); own = await ownVehicle(c, a.vehicle_id!, l); if (own.status !== "free") throw new Problem(`${own.number} is still on another trip.`, 409); who = own.number; }
     // Someone who can't see costs may still hand over. The whole agreed cost then stays with the first carrier until the rest is known.
@@ -546,6 +548,7 @@ command({
   async run(c, a) {
     const l = await c.load(a.load_id, true);
     if (!a.number && !a.file_id) throw new Problem("Add the file or the number on the paper.");
+    if (/proof of delivery|signed delivery/i.test(a.kind) && !(await c.q("select 1 from legs g join loads k on k.id=g.load_id where (k.id=$1 or k.parent_id=$1) and g.status in ('moving','held','done') limit 1", [l.id])).length) throw new Problem("The cargo has not left yet, so there can't be a proof of delivery.", 409);
     if (a.file_id) { const [f] = await c.q("select load_id from files where id=$1", [a.file_id]); if (f?.load_id !== l.id) throw new Problem("That file belongs to another load.", 409); }
     await c.q("insert into load_documents(load_id, kind, legal, phase, number, expires_on, status, file_id, updated_by) values ($1,$2,false,'dispatch',$3,$4,'received',$5,$6) on conflict (load_id, kind) do update set number=coalesce(nullif(excluded.number,''),load_documents.number), expires_on=coalesce(excluded.expires_on, case when load_documents.expires_on>=$7 then load_documents.expires_on end), file_id=coalesce(excluded.file_id,load_documents.file_id), status='received', note='', updated_by=$6, updated_at=now()", [l.id, a.kind, a.number, a.expires_on, a.file_id, c.user.id, today()]);
     await c.log("paper.received", "load", l.id, `${l.ref}: ${a.kind} received`, { loadId: l.id });

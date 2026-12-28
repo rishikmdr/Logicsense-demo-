@@ -45,8 +45,8 @@ describe("splitting", () => {
     await refused(act(TARA, "load.split", { id: l.id, batches: [50, 50] }), 409); await refused(act(TARA, "leg.save", { load_id: l.id, mode: "road", partner_id: null, from_id: 1, to_id: 2 }), 409, /Plan each batch/);
     const kids = await query("select * from loads where parent_id=$1 order by id", [l.id]); expect(kids.map((k) => [k.weight_t, k.price])).toEqual([[60, 0], [40, 0]]); await refused(act(TARA, "load.split", { id: kids[0].id, batches: [30, 30] }), 409, /already a batch/);
     for (const [i, k] of kids.entries()) {
-      const g = await act(TARA, "leg.save", { load_id: k.id, mode: "road", partner_id: await partner("Garuda Roadways"), from_id: k.origin_id, to_id: k.dest_id, agreed_cost: 1000 }); await papers(k.id); await papers(k.id, "delivery"); await act(TARA, "leg.release", { id: g.id }); expect((await load(l.id)).stage).toBe("moving");
-      await act(TARA, "leg.finish", { id: g.id }); expect((await load(l.id)).stage).toBe(i ? "delivered" : "moving");
+      const g = await act(TARA, "leg.save", { load_id: k.id, mode: "road", partner_id: await partner("Garuda Roadways"), from_id: k.origin_id, to_id: k.dest_id, agreed_cost: 1000 }); await papers(k.id); await act(TARA, "leg.release", { id: g.id }); expect((await load(l.id)).stage).toBe("moving");
+      await papers(k.id, "delivery"); await act(TARA, "leg.finish", { id: g.id }); expect((await load(l.id)).stage).toBe(i ? "delivered" : "moving");
     }
     await refused(act(15, "invoice.create", { load_id: kids[0].id }), 400, /whole load/); const inv = await act(15, "invoice.create", { load_id: l.id }, "Proof is with the batches"); expect(inv.total).toBeCloseTo(l.total * 1.18, 2); expect((await load(kids[1].id)).stage).toBe("invoiced"); expect((await one("select count(*) n from load_money where load_id=any($1)", [kids.map((k) => k.id)])).n * 0).toBe(0);
   });

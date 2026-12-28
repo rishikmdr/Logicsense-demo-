@@ -30,8 +30,8 @@ describe("a load's whole life", () => {
     await act(TARA, "quote.send", { id: q.id, vendor_ids: [1] }); await act(TARA, "booking.create", booking({ id: e.load_id, vendor: 1 }));
     await act(TARA, "plan.from_quote", { load_id: e.load_id }); const legs = await query("select * from legs where load_id=$1 order by seq", [e.load_id]);
     expect(legs.map((g) => g.mode)).toEqual(p.options[0].legs.map((g: any) => g.mode)); expect(legs[0].to_id).toBe(legs[1].from_id);
-    await papers(e.load_id); await papers(e.load_id, "delivery"); await refused(act(TARA, "leg.release", { id: legs[1].id }), 409, /Leg 1 is not finished/);
-    for (const g of legs) { await act(TARA, "leg.release", { id: g.id }); await act(TARA, "leg.finish", { id: g.id }); } expect((await load(e.load_id)).stage).toBe("delivered");
+    await papers(e.load_id); await refused(act(TARA, "leg.release", { id: legs[1].id }), 409, /Leg 1 is not finished/);
+    for (const g of legs) { await act(TARA, "leg.release", { id: g.id }); await papers(e.load_id, "delivery"); await act(TARA, "leg.finish", { id: g.id }); } expect((await load(e.load_id)).stage).toBe("delivered");
     await refused(act(TARA, "plan.from_quote", { load_id: e.load_id }), 409);
   });
 });
@@ -73,7 +73,7 @@ describe("what can happen on the way", () => {
   it("delivery counts only at the end, and the cargo can arrive in parts, short or damaged", async () => {
     const l = await booked(), at = await load(l.id), mid = await place("Indore"), p = await partner("Garuda Roadways");
     const a = await act(TARA, "leg.save", { load_id: l.id, mode: "road", partner_id: p, from_id: at.origin_id, to_id: mid, agreed_cost: 1 }), b = await act(TARA, "leg.save", { load_id: l.id, mode: "road", partner_id: p, from_id: mid, to_id: at.dest_id, agreed_cost: 1 });
-    await papers(l.id); await papers(l.id, "delivery"); await act(TARA, "leg.release", { id: a.id }); await refused(act(TARA, "leg.release", { id: b.id }), 409, /Leg 1 is not finished/);
+    await papers(l.id); await act(TARA, "leg.release", { id: a.id }); await papers(l.id, "delivery"); await refused(act(TARA, "leg.release", { id: b.id }), 409, /Leg 1 is not finished/);
     expect(await act(TARA, "leg.finish", { id: a.id })).toEqual({ delivered: false }); expect((await load(l.id)).stage).toBe("moving");
     await act(TARA, "leg.release", { id: b.id }); expect(await act(TARA, "leg.part", { id: b.id, quantity: 8 })).toMatchObject({ so_far: 8, left: 12 }); await refused(act(TARA, "leg.part", { id: b.id, quantity: 12 }), 409, /everything/);
     await refused(act(TARA, "leg.finish", { id: b.id, outcome: "short", delivered_qty: 5, note: "Lost bundles" }), 400, /already delivered before/); await refused(act(TARA, "leg.finish", { id: b.id, outcome: "short", delivered_qty: 20, note: "Lost bundles" }), 400, /less than that/); await refused(act(TARA, "leg.finish", { id: b.id, outcome: "damaged" }), 400, /what happened/);

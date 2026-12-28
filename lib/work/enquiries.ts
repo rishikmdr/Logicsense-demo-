@@ -5,7 +5,7 @@ import { query, tx, type Q, type Row } from "../db";
 import { givesOrders, judge, readMessage, readOffline, splitLoads, type Asked, type Candidate, type Judgement, type Reading, type ReadBy } from "../ai/reader";
 import { linkRun, outgoingProblems, ruleWork, TEAM, type AgentKey, type Stamp } from "../ai/team";
 import { UNITS } from "../catalog";
-import { convert, qty, quantityText } from "../words";
+import { convert, qty, quantityText, shortCargo } from "../words";
 import { deliver } from "../connect/send";
 
 export const CHANNELS = ["email", "whatsapp", "phone", "file", "form", "sms", "other"] as const;
@@ -306,7 +306,7 @@ export async function refreshQuantity(c: { q: Q }, loadId: number) {
 }
 async function titleFor(q: Q, e: Row) {
   const n = await names(q, e as any);
-  return [e.cargo_text?.slice(0, 80) || n.t || "Cargo", [n.o ?? e.origin_text, n.d ?? e.dest_text].filter(Boolean).join(" to ")].filter(Boolean).join(", ");
+  return [shortCargo(e.cargo_text) || n.t || "Cargo", [n.o ?? e.origin_text, n.d ?? e.dest_text].filter(Boolean).join(" to ")].filter(Boolean).join(", ");
 }
 export async function newLoad(c: Ctx, e: Row): Promise<Row> {
   const title = await titleFor(c.q, e), ref = await c.ref("load"), { w, v } = measures(e as any);

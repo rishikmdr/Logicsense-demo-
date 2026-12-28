@@ -13,8 +13,8 @@ export function Price() {
     {old.length > 0 && <Panel title="Earlier quotes" pad={false}>{old.map((q: Any) => <details key={q.id} style={{ borderBottom: "1px solid var(--line)" }}><summary style={{ padding: "12px 16px", cursor: "pointer" }}><b className="strong">{q.ref}</b> {cash(q.total, q.currency)} for {qty(q.quantity, q.unit)}, {date(q.created_at)} <Badge tone={Q[q.status][1]}>{Q[q.status][0]}</Badge></summary><div style={{ padding: "0 16px 16px" }}><Inside q={q} early={false} /></div></details>)}</Panel>}</div>;
 }
 function Quote({ q, early }: { q: Any; main?: boolean; early: boolean }) {
-  const { can, open } = useLoad(), out = q.valid_until < day0(), send = early && can("price.quote") && ["ready", "sent"].includes(q.status) && !out;
-  return <Panel title={<>Quote {q.ref} <Badge tone={Q[q.status][1]}>{Q[q.status][0]}</Badge></>} actions={send && <button className={`btn small ${q.status === "ready" ? "primary" : ""}`} onClick={() => open("send", q)}>{q.status === "ready" ? "Choose vendors and send" : "Send again"}</button>}><Inside q={q} early={early} /></Panel>;
+  const { can, open } = useLoad(), out = q.valid_until < day0(), unsent = q.status === "sent" && q.to.length > 0 && q.to.every((r: Any) => ["not connected", "failed", "no address", "not checked"].includes(r.delivery)), send = early && can("price.quote") && ["ready", "sent"].includes(q.status) && !out;
+  return <Panel title={<>Quote {q.ref} <Badge tone={unsent ? "warn" : Q[q.status][1]}>{unsent ? "Not delivered yet" : Q[q.status][0]}</Badge></>} actions={send && <button className={`btn small ${q.status === "ready" ? "primary" : ""}`} onClick={() => open("send", q)}>{q.status === "ready" ? "Choose vendors and send" : "Send again"}</button>}><Inside q={q} early={early} /></Panel>;
 }
 function Inside({ q, early }: { q: Any; early: boolean }) {
   const { can, seesCost, open } = useLoad(), b = q.breakdown ?? {}, out = q.valid_until < day0() && ["ready", "sent"].includes(q.status);

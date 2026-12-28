@@ -439,3 +439,16 @@ export function holdRange(agreed: unknown, min: number | null, max: number | nul
   if (n.length === 1) return { temp_min: n[0] - 3, temp_max: n[0] + 3 };
   return { temp_min: min, temp_max: max };
 }
+
+/** A few words that name the cargo, for titles: "137 MT steel coils from Raipur to Colombo, ready 9 Jan" becomes "Steel coils". */
+export function shortCargo(text: string | null | undefined): string {
+  let t = String(text ?? "").split(/\s*(?:\n|;|\bAlso in this message\b|\bAlso I\b)/i)[0].replace(/\s+/g, " ").trim();
+  t = t.split(/[,.]?\s+(?:from\s+\p{Lu}|ex\s+\p{Lu}|to\s+\p{Lu}|for (?:delivery|shipment|export)|ready\b|deliver(?:y|ed)? (?:by|to|at)|pick ?up\b|needed by|required by|available (?:from|on))/u)[0];
+  const bare = t.replace(/^(?:about |approx\.? |around )?[\d.,]+(?!\s*(?:ft|feet|foot|mm|cm|inch)\b)\s*(?:x\s*)?(?:mts?|metric tonnes?|tonnes?|tons?|t|kgs?|cbm|units?|nos\.?|pcs|pieces|cartons?|pallets?|bags?|containers?|kl|litres?|liters?)?\s+(?:of\s+)?/i, "");
+  t = (/\p{L}{3}/u.test(bare) ? bare : t).replace(/[\s,.:;-]+$/, "");
+  if (t.length > 60) t = t.slice(0, 61).replace(/\s+\S*$/, "").replace(/[\s,.:;-]+$/, "");
+  return t && t[0].toUpperCase() + t.slice(1);
+}
+
+/** One meaning of "late" for the whole app: expected at least an hour after the plan, or already more than an hour past the expected arrival. */
+export const isLate = (g: { late_hours: number; eta: string | Date | null }) => g.late_hours >= 1 || (!!g.eta && Date.now() - +new Date(g.eta) > 36e5);

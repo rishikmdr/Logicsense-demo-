@@ -142,7 +142,7 @@ export async function settleMatches(w: World, made: Made[]) {
 const APPROVER: Record<string, Role> = { "price.change": "Supervisor", "price.prefer_vendor": "Supervisor", "match.settle": "Supervisor", "price.approve_low": "Senior supervisor", "booking.override": "Senior supervisor", "plan.approve": "Senior supervisor", "credit.change": "Accounts", "money.approve_bill": "Operations head", "docs.verify": "Supervisor" };
 class Gate { private n = 0; private open!: () => void; private p = new Promise<void>((r) => { this.open = r; }); constructor(private want: number) { if (!want) this.open(); } async arrive() { if (++this.n >= this.want) this.open(); await Promise.race([this.p, sleep(45_000)]); } leave() { if (--this.want <= this.n) this.open(); } }
 export async function runLoads(w: World, made: Made[]) {
-  const gate = new Gate(w.loads.filter((l) => l.flags.has("squeeze")).length); w.facts.stages = {}; w.facts.small = { asked: 0, refused: 0 }; w.facts.used = {}; w.facts.rules = {}; w.facts.silent = [];
+  const gate = new Gate(w.loads.filter((l) => l.flags.has("squeeze")).length); w.facts.stages = {}; w.facts.small = { asked: 0, refused: 0 }; w.facts.used = {}; w.facts.rules = {};
   await Promise.all(w.loads.map(async (l) => { const life = new Life(w, l, made.filter((m) => m.l === l), gate); try { await life.run(); } catch (e: any) { problem(`Load ${l.n} (${life.ref}, ${l.end}, ${[...l.flags].join(" ")}) stopped at "${life.step}": ${e.message}`); if (l.flags.has("squeeze") && !life.passed) gate.leave(); } }));
 }
 class Life {
@@ -237,7 +237,7 @@ class Life {
       if (won.length !== 1) throw new Error(`${won.length} of 3 bookings at the same moment went through: ${rs.map((r) => `${r.status} ${r.body.error ?? ""}`).join(" / ")}`); this.w.facts.races = (this.w.facts.races ?? 0) + 1;
     } else {
       const noShipper = this.has("noShipper"), credit = this.has("credit"), open = this.l.flags.has("openMatch");
-      const rule = noShipper ? /Shipper and cargo/ : credit && base.payment_basis === "credit" ? /credit limit/ : null; if (open) this.has("openMatch");
+      const rule = noShipper ? /Shipper and cargo/ : credit && this.made[0].a.vendor >= 54 && base.payment_basis === "credit" ? /credit limit/ : null; if (open) this.has("openMatch");
       await this.through(p, "booking.create", { ...base, vendor_id: vs[0], ...(noShipper ? { shipper_name: "", acceptance: "" } : {}) }, "The vendor confirmed on the phone and sends the papers today", rule);
     }
     const b = await this.q("select * from bookings where load_id=$1 and status='active'", [this.id]); if (b.length !== 1) throw new Error(`it has ${b.length} bookings`);
@@ -262,7 +262,7 @@ class Life {
       const page = await s.see("space", { id }), fit = page.rows.filter((x: Row) => x.fits && x.voyage_id !== this.w.small); if (!fit.length) throw new Error(`No ship fits: ${page.rows.map((x: Row) => x.stop.join(", ")).join(" / ")}`); if (!page.stamp) problem(`${this.ref}: the ship comparison has no QA stamp`);
       await s.act("space.propose", { load_id: id, voyage_id: fit[0].voyage_id }); await this.space(id);
     };
-    if (this.has("early") && id === this.id) { const [x] = await this.q("select 1 from allocations where load_id=$1 and status<>'released'", [id]); if (!x) await share(false); }
+    if (route.modes.includes("sea") && this.has("early") && id === this.id) { const [x] = await this.q("select 1 from allocations where load_id=$1 and status<>'released'", [id]); if (!x) await share(false); }
     for (const [i, mode] of route.modes.entries()) {
       const from = this.w.place.get(route.places[i])!, to = this.w.place.get(route.places[i + 1])!; if (mode === "sea") { const [x] = await this.q("select 1 from allocations where load_id=$1 and status<>'released'", [id]); if (!x) await share(this.has("squeeze")); continue; }
       const name = i === 0 && id === this.id && this.has("badPartner") ? "Rustgate Movers" : i === 0 && id === this.id && this.has("newPartner") ? "Newleaf Trucking" : mode === "rail" ? "Graniterail Freight" : this.r.pick(["Ironwood Haulage", "Cedarline Roadways", "Junction Transport", "Swiftwater Carriers"]);

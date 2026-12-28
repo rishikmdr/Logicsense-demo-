@@ -158,6 +158,7 @@ describe("messages from outside", () => {
     expect((await query("select name from files where message_id=$1", [r.id])).map((f) => f.name)).toEqual(["list.pdf"]); expect((await one("select body from messages where id=$1", [r.id])).body).toContain("File not kept: bad.html");
   });
   it("a flood is slowed down, for that key only", async () => {
+    process.env.INTAKE_PER_MINUTE = "120";
     const a = (await act(JAY, "key.create", { name: "Loud" })).key, b = (await act(JAY, "key.create", { name: "Quiet" })).key; let last = 0; for (let i = 0; i < 121; i++) last = (await post(a, { id: "same" })).status; expect(last).toBe(429); expect((await post(b, {})).status).toBe(200);
   });
   it("a stopped key no longer works", async () => { const k = await act(JAY, "key.create", { name: "Old" }); await act(JAY, "key.stop", { id: k.id }); expect((await post(k.key, {})).status).toBe(401); });

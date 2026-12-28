@@ -3,6 +3,7 @@
 import { usePathname, useSearchParams } from "next/navigation";
 import { useCallback, useState, type ReactNode } from "react";
 import { ago, Button, dateTime, Field, Modal, type Any, type Tone } from "@/components/ui";
+import { isLate } from "@/lib/words";
 
 /** Keeps the chosen item and filters in the address without asking the server for the page again, so a choice shows at once. */
 export function useAddress(): [URLSearchParams, (change: Record<string, string | null>) => void] {
@@ -17,7 +18,7 @@ export const short = (place: string) => place.replace(/ \(.*/, "");
 export interface Health { shape: "circle" | "diamond" | "square"; tone: Tone; flag: string; late: boolean; stuck: boolean; quiet: boolean; hot: boolean; order: number; all: { tone: Tone; text: string }[] }
 /** What is wrong with a moving leg, in the order a person should care: cargo in danger, stuck, late, silent. */
 export function health(g: Any): Health {
-  const all: Health["all"] = [], t = g.temperature, hot = t != null && g.temp_min != null && (t < g.temp_min || t > g.temp_max), waits = ["customs_hold", "port_wait", "border_wait", "breakdown", "damage"], stuck = g.status === "held" || waits.includes(g.last_type), over = g.eta ? -hoursTo(g.eta) : 0, late = g.late_hours >= 1 || over > 1, quiet = g.quiet_hours > g.update_every_hours;
+  const all: Health["all"] = [], t = g.temperature, hot = t != null && g.temp_min != null && (t < g.temp_min || t > g.temp_max), waits = ["customs_hold", "port_wait", "border_wait", "breakdown", "damage"], stuck = g.status === "held" || waits.includes(g.last_type), over = g.eta ? -hoursTo(g.eta) : 0, late = isLate(g), quiet = g.quiet_hours > g.update_every_hours;
   if (hot) all.push({ tone: "bad", text: `${t}°C, too ${t > g.temp_max ? "warm" : "cold"}` });
   if (stuck) all.push({ tone: g.last_type === "damage" ? "bad" : "serious", text: waits.includes(g.last_type) ? EVENT[g.last_type] : "Held" });
   if (late) all.push({ tone: over > 1 || g.late_hours > 24 ? "serious" : "warn", text: over > 1 ? "Should have arrived" : `${span(g.late_hours)} late` });

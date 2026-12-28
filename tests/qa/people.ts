@@ -75,7 +75,8 @@ export class Person {
     const walk = (v: unknown, at: string): void => { if (Array.isArray(v)) { for (const x of v) walk(x, at); } else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) { if ((HIDDEN.has(k) || (!bills && BILLS.has(k))) && x != null && typeof x !== "boolean" && !(Array.isArray(x) && !x.length) && found++ < 2) leaks.push(`${this.role} was sent "${k}" by ${what} (${at || "top"})`); walk(x, at ? `${at}.${k}` : k); } };
     if (r.status === 200) walk(r.body, "");
     if (this.role !== "Executive") return;
-    const mine = seenRefs.get(this.id) ?? seenRefs.set(this.id, new Map()).get(this.id)!; for (const m of r.text.matchAll(/\bLD-\d+(?:-\d+)?/g)) if (!mine.has(m[0])) mine.set(m[0], what);
+    const mine = seenRefs.get(this.id) ?? seenRefs.set(this.id, new Map()).get(this.id)!; const refs = (v: unknown, at: string): void => { if (typeof v === "string") { for (const m of v.matchAll(/\bLD-\d+(?:-\d+)?/g)) if (!mine.has(m[0])) mine.set(m[0], `${what}, ${at || "text"}`); } else if (Array.isArray(v)) { for (const x of v) refs(x, at); } else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) refs(x, at ? `${at}.${k}` : k); };
+    refs(r.body && typeof r.body === "object" ? r.body : r.text, "");
     for (const m of r.text.matchAll(/\d[\d,]*\.\d{1,2}\b/g)) { const k = String(Number(m[0].replaceAll(",", ""))); if (!seenAmounts.has(k)) seenAmounts.set(k, `${what} to ${this.name}`); }
   }
   private async go(what: string, path: string, init: RequestInit = {}) { const r = await call(what, path, { ...init, cookie: this.cookie }); this.inspect(what, r); return r; }
