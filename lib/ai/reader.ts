@@ -348,7 +348,7 @@ const agreed = (w: string, other: string[]) => EITHER.some((m) => m.has(w) && ot
 const stateOf = (t: string) => [[/\b(fresh(?! (enquiry|inquiry|load|quote|rate|request|requirement|stock|order|offer|booking))|chilled)\b/i, "fresh"], [/\bfrozen\b/i, "frozen"], [/\b(dried|dehydrated)\b/i, "dried"]].filter(([re]) => (re as RegExp).test(t)).map(([, n]) => n as string);
 /** Words right after the goods that turn them into other goods: wheat flour is not wheat, phone covers are not phones. */
 const MADE_OF = /^(flour|powder|cover|fitting|body|bodie|bodies|trolley|slurry|cord|starch|husk|bran|peel|pulp|juice|oil|sticker|charger|tube|valve|flange|wheel|bracket)s?$/;
-interface View { l: Candidate; f: string[]; a: string[]; verdict: Judgement["verdict"]; strong: number; ask: string }
+interface View { l: Candidate; f: string[]; a: string[]; verdict: Judgement["verdict"]; strong: number; /** How closely quantity and dates agree, to choose between several loads that could fit. */ near: number; ask: string }
 function compare(e: Asked, l: Candidate): View | null {
   if (e.destination && l.destination && e.destination !== l.destination) return null;
   const text = `${e.cargo_text}\n${e.raw}`, theirs = l.texts.join("\n"), f: string[] = [], a: string[] = [];
@@ -385,11 +385,11 @@ function compare(e: Asked, l: Candidate): View | null {
   const degrees = (v: unknown) => (String(v ?? "").match(/-?\d+(?:\.\d+)?/g) ?? []).map(Number), t1 = degrees(e.answers.temperature), t2 = degrees(l.answers?.temperature);
   if (t1.length && t2.length) { const apart = Math.max(Math.min(...t1) - Math.max(...t2), Math.min(...t2) - Math.max(...t1)); if (apart > 5) { a.push(`Different temperature: ${e.answers.temperature}°C here, ${l.answers.temperature}°C on ${l.ref}`); clash = true; } else if (Math.max(...t1.map(Math.abs), 0) > 0) f.push(`Same temperature range: ${e.answers.temperature}°C`); }
   /* Quantity. A different quantity is never a reason to call two loads different. */
-  const q = e.quantity == null ? null : convert(e.quantity, e.unit, l.unit); let sameQty = false, qtyDiffers = false;
+  const q = e.quantity == null ? null : convert(e.quantity, e.unit, l.unit); let sameQty = false, qtyDiffers = false, fits = 0;
   if (q != null && l.qty_max != null && l.qty_min != null) {
     const near = (u: number, v: number) => Math.abs(u - v) <= 0.03 * Math.max(u, v); sameQty = near(q, l.qty_min) && near(q, l.qty_max) || (l.qty_min !== l.qty_max && (near(q, l.qty_min) || near(q, l.qty_max)));
     if (sameQty) f.push(`Same quantity: ${qty(e.quantity!, e.unit)}`);
-    else { qtyDiffers = true; const part = share(q, l.qty_max), range = quantityText({ qty_min: l.qty_min, qty_max: l.qty_max, unit: l.unit }).replace(", not confirmed", ""); a.push(q < l.qty_max && part ? `Quantity is ${qty(e.quantity!, e.unit)}, exactly ${part} of ${range} on ${l.ref}. That happens when a load is split between vendors` : q > l.qty_min && q < l.qty_max ? `Quantity is ${qty(e.quantity!, e.unit)}, inside the ${range} already asked for` : `Quantity is ${qty(e.quantity!, e.unit)}, against ${range} on ${l.ref}. One client may tell vendors different amounts`); }
+    else { qtyDiffers = true; const part = share(q, l.qty_max); if (part) fits = 2; const range = quantityText({ qty_min: l.qty_min, qty_max: l.qty_max, unit: l.unit }).replace(", not confirmed", ""); a.push(q < l.qty_max && part ? `Quantity is ${qty(e.quantity!, e.unit)}, exactly ${part} of ${range} on ${l.ref}. That happens when a load is split between vendors` : q > l.qty_min && q < l.qty_max ? `Quantity is ${qty(e.quantity!, e.unit)}, inside the ${range} already asked for` : `Quantity is ${qty(e.quantity!, e.unit)}, against ${range} on ${l.ref}. One client may tell vendors different amounts`); }
   }
   const tonnes = (s: string) => findAmounts(dropTransport(numerals(s))).map((x) => convert(x.quantity, x.unit, "tonne")).find((w) => w != null), w1 = q == null ? tonnes(e.raw) : null, w2 = q == null ? tonnes(theirs) : null;
   if (q == null && w1 && w2 && Math.abs(w1 - w2) <= 0.03 * w2) { sameQty = true; f.push(`Same weight: ${qty(w1, "tonne")}`); }
@@ -406,11 +406,11 @@ function compare(e: Asked, l: Candidate): View | null {
     : gap != null && gap > 45 && strong < 1 ? "different" : farStart && !strong && !sameQty ? "different" : "unsure";
   const ask = verdict === "different" ? "" : verdict === "same" ? (qtyDiffers ? "Is this the full quantity for the shipment, or will it move in several lots?" : gap && gap > 2 ? "What is the exact date the cargo will be ready?" : "")
     : !e.destination || !e.origin ? `${!e.origin && !e.destination ? "What are the exact loading point and the final destination" : !e.origin ? "What is the exact loading point" : "What is the final destination"} for this cargo?` : !strong ? DETAIL[e.cargo_type ?? ""] ?? "What exactly are the goods, and how are they packed?" : qtyDiffers ? "Is this the full quantity for the shipment, or will it move in several lots?" : "What is the exact date the cargo will be ready?";
-  return { l, f, a, verdict, strong, ask };
+  return { l, f, a, verdict, strong, near: (sameQty ? 3 : fits) + (gap === 0 ? 2 : gap != null && gap <= 3 ? 1 : 0), ask };
 }
 /** A plain comparison used when Claude is not connected. It weighs the same evidence by rule, but it cannot read meaning as Claude does, and the app says so. */
 export function judgeOffline(e: Asked, loads: Candidate[]): Judgement {
-  const rank = { same: 2, unsure: 1, different: 0 }, views = loads.map((l) => compare(e, l)).filter((v): v is View => !!v).sort((x, y) => rank[y.verdict] - rank[x.verdict] || y.strong - x.strong || y.f.length - y.a.length - (x.f.length - x.a.length));
+  const rank = { same: 2, unsure: 1, different: 0 }, views = loads.map((l) => compare(e, l)).filter((v): v is View => !!v).sort((x, y) => rank[y.verdict] - rank[x.verdict] || y.strong - x.strong || y.near - x.near || y.f.length - y.a.length - (x.f.length - x.a.length));
   const v = views[0];
   if (!v) return { load_ref: null, verdict: "different", sureness: "fairly sure", summary: "No open load has this cargo and destination, so it looks like a new load.", reasons_for: [], reasons_against: [], ask: "", by: "built-in reader" };
   // Two open loads that fit equally well cannot be told apart by rule.

@@ -128,6 +128,16 @@ describe("closing and reopening an enquiry", () => {
   });
 });
 describe("two people at the same moment", () => {
+  it("a question about a load that is joined to another follows the cargo", async () => {
+    const w = { cargo: "Machinery and project cargo", unit: "unit", quantity: 7, from: "Pune", to: "Durban", text: "7 lathe machines, serial LX-9917" }, a = await enquiry({ ...w, vendor: 4 }), b = await enquiry({ ...w, vendor: 5 }), c = await enquiry({ ...w, vendor: 6 });
+    await query("update matches set status='different' where enquiry_id=$1 and status='open'", [b.id]); await query("update matches set load_id=$2, status='open', summary=$3, decided_by=null where id=$1", [c.match.id, b.load_id, `This could be ${b.load_ref}.`]);
+    await act(NISHA, "load.join", { from_id: b.load_id, to_ref: a.load_ref, why: "One shipper" }); expect(await one("select status, load_id, summary from matches where id=$1", [c.match.id])).toEqual({ status: "open", load_id: a.load_id, summary: `This could be ${a.load_ref}.` });
+    await act(NISHA, "match.decide", { id: c.match.id, decision: "same", why: "One shipper" }); expect((await one("select count(distinct load_id) n from enquiries where id=any($1)", [[a.id, b.id, c.id]])).n).toBe(1);
+  });
+  it("a match between two branches goes to a supervisor", async () => {
+    const w = { cargo: "Steel and metals", quantity: 33, from: "Pune", to: "Durban", text: "33 MT copper wire rods" }, a = await enquiry({ ...w, vendor: 4 }); await query("update loads set branch_id=2 where id=$1", [a.load_id]); const b = await enquiry({ ...w, vendor: 5, who: ASHA });
+    expect(b.match).toMatchObject({ verdict: "same", load_ref: a.load_ref, escalated: true });
+  });
   it("matching enquiries made together are compared with each other", async () => {
     const same = { cargo: "Machinery and project cargo", from: "Kochi", to: "Raipur", unit: "FRT", quantity: 33, answers: { dims: "4 x 2 x 2 m" }, text: "Cotton ginning machine, 2 crates" };
     const [a, b] = await Promise.all([enquiry({ ...same, vendor: 6 }), enquiry({ ...same, vendor: 7 })]); const open = await query("select id from matches where status='open' and enquiry_id=any($1) and load_id=any($2)", [[a.id, b.id], [a.load_id, b.load_id]]); expect(open).toHaveLength(1);

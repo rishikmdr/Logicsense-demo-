@@ -324,12 +324,12 @@ export async function addPapers(c: { q: Q }, loadId: number, typeId: number | nu
 }
 export async function recordJudgement(c: Ctx, e: Row, j: Judgement): Promise<Row> {
   await c.q("update matches set status='superseded' where enquiry_id=$1 and status='open'", [e.id]);
-  const [cand] = j.load_ref ? await c.q("select id, ref, stage from loads where ref=$1", [j.load_ref]) : [];
+  const [cand] = j.load_ref ? await c.q("select x.id, x.ref, x.stage, x.branch_id is distinct from o.branch_id other_branch from loads x left join loads o on o.id=$2 where x.ref=$1", [j.load_ref, e.load_id]) : [];
   const near = cand && OPEN.includes(cand.stage) && cand.id !== e.load_id ? cand : null, open = near && j.verdict !== "different";
   const [m] = await c.q("insert into matches(enquiry_id, load_id, verdict, sureness, summary, reasons_for, reasons_against, ask, judged_by, status, escalated, stamp) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) returning *",
-    [e.id, near?.id ?? null, j.verdict, j.sureness, j.summary, JSON.stringify(j.reasons_for), JSON.stringify(j.reasons_against), j.ask, j.by, open ? "open" : "different", !!open && j.verdict === "unsure", j.stamp ? JSON.stringify(j.stamp) : null]);
+    [e.id, near?.id ?? null, j.verdict, j.sureness, j.summary, JSON.stringify(j.reasons_for), JSON.stringify(j.reasons_against), j.ask, j.by, open ? "open" : "different", !!open && (j.verdict === "unsure" || near.other_branch), j.stamp ? JSON.stringify(j.stamp) : null]);
   await linkRun(c.q, j.stamp, { load_id: e.load_id });
-  return { ...m, load_ref: near?.ref ?? null };
+  return { ...m, load_ref: near?.ref ?? null }; // Loads of two branches are joined by someone who may see both.
 }
 command({
   name: "enquiry.create", title: "Create an enquiry", permission: "inbox.work", schema: createSchema,
@@ -456,6 +456,11 @@ async function joinLoads(c: Ctx, fromId: number, toId: number, why: string, what
   await c.q("update notes set load_id=$2 where load_id=$1", [fromId, toId]);
   await c.q("update quotes set status='superseded' where load_id=$1 and status in ('ready','sent')", [fromId]);
   // Questions about the load that is gone, and questions between two enquiries that now share a load, are settled.
+  // A question another vendor's enquiry raised about the load that is gone is now a question about the load it became.
+  for (const m of await c.q("select m.id, m.summary, m.reasons_for, m.reasons_against, exists (select 1 from matches o where o.enquiry_id=e.id and o.load_id=$2 and o.status in ('open','different') and o.decided_by is not null) settled from matches m join enquiries e on e.id=m.enquiry_id where m.status='open' and m.load_id=$1 and e.load_id<>$2", [fromId, toId])) {
+    if (m.settled) continue; const now = (t: string) => t.replaceAll(from.ref, to.ref);
+    await c.q("update matches set load_id=$2, summary=$3, reasons_for=$4, reasons_against=$5 where id=$1", [m.id, toId, m.summary.includes(from.ref) && m.summary.includes(to.ref) ? `This could be ${to.ref}, which ${from.ref} has now joined.` : now(m.summary), JSON.stringify((m.reasons_for ?? []).map(now)), JSON.stringify((m.reasons_against ?? []).map(now))]);
+  }
   await c.q("update matches set status='superseded' where status='open' and (load_id=$1 or (load_id=$2 and enquiry_id in (select id from enquiries where load_id=$2)))", [fromId, toId]);
   await c.q("update files set load_id=$2 where load_id=$1", [fromId, toId]);
   await c.q("insert into load_documents(load_id, kind, legal, phase, number, expires_on, status, file_id, updated_by) select $2, kind, legal, phase, number, expires_on, status, file_id, updated_by from load_documents where load_id=$1 and status in ('received','verified') on conflict (load_id, kind) do update set number=excluded.number, expires_on=excluded.expires_on, status=excluded.status, file_id=excluded.file_id, updated_by=excluded.updated_by, updated_at=now() where load_documents.status='missing'", [fromId, toId]);

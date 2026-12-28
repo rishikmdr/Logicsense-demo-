@@ -1,6 +1,6 @@
 import { enq, not, P, T, type Sample } from "./kit";
 /** Forty awkward messages written after all tuning was finished, and scored once before anything was changed for them: 34 single messages here and 6 with several loads below.
-    FIRST */
+    First score: kind 34 of 34, cargo 17 of 20, quantity 23 of 25, start 19 of 20, destination 20 of 20, ready date 16 of 20. */
 export const FRESH_2: Sample[] = [
   enq(`yaar jldi btao, 16 tan mirchi guntur wali, vizag se colombo, sat ko gaadi lagegi`, T.GRN, 16, "tonne", P.VIZ, P.CMB, "2027-01-02"),
   enq(`Hlo sir\n28 mt std maal\nMS wire rod\nRaipur - Kathmandu\nlagana h 6 jan ko\nrate do bhai`, T.STL, 28, "tonne", P.RAI, P.KTM, "2027-01-06"),

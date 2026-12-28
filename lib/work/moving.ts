@@ -561,6 +561,7 @@ command({
     if (d.status === "missing") throw new Problem("This paper has not been received yet.", 409);
     if (a.ok && d.expires_on && d.expires_on < today()) throw new Problem("This paper has expired, so it can't be verified.", 409);
     if (!a.ok && a.note.length < 3) throw new Problem("Say what is wrong with it.");
+    if (a.ok) { await c.check("second_check", d.legal && d.updated_by === c.user.id, `You added the ${d.kind.toLowerCase()} yourself. A colleague should verify it.`); await c.enforce(l.id); }
     await c.q("update load_documents set status=$2, note=$3, updated_by=$4, updated_at=now() where id=$1", [a.id, a.ok ? "verified" : "rejected", a.note, c.user.id]);
     await c.log(a.ok ? "paper.verified" : "paper.rejected", "load", l.id, `${l.ref}: ${d.kind} ${a.ok ? "verified" : "rejected"}`, { loadId: l.id, reason: a.note });
   },

@@ -15,6 +15,7 @@ export const RULES: { key: string; area: string; name: string; description: stri
   { key: "same_identifiers", area: "Booking", name: "Second duplicate check", description: "The same shipper, container or chassis number is already on another live load.", mode: "approval", override: "match.settle" },
   { key: "credit_limit", area: "Booking", name: "Vendor credit limit", description: "The booking would take the vendor over the agreed credit.", mode: "approval", override: "credit.change" },
   { key: "legal_papers", area: "Moving", name: "No papers, no dispatch", description: "Legally required papers must be verified before cargo moves. This one cannot be switched off.", mode: "stop", override: "", fixed: true },
+  { key: "second_check", area: "Moving", name: "Second person checks legal papers", description: "The person who added a legal paper should not be the one who verifies it.", mode: "warn", override: "plan.approve" },
   { key: "partner_papers", area: "Moving", name: "Partner licence and insurance", description: "A partner with a missing or expired licence or insurance cannot move cargo.", mode: "stop", override: "" },
   { key: "partner_checks", area: "Moving", name: "Partner background checks", description: "Contact and history checks are done before a partner's first load.", mode: "approval", override: "plan.approve" },
   { key: "company_papers", area: "Moving", name: "Company papers", description: "Papers your company asks for, beyond the legal ones.", mode: "approval", override: "plan.approve" },

@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { RULES } from "../../lib/catalog";
 import { ALL_PERMISSIONS } from "../../lib/permissions";
-import { act, booked, booking, COST, delivered, enquiry, IRA, invoiced, JAY, load, moving, OMAR, one, papers, partner, planned, quoted, query, raw, refused, rule, sailing, say, separate, TARA, TO_DUBAI, type Wanted } from "./help";
+import { FARAH, act, booked, booking, COST, delivered, enquiry, IRA, invoiced, JAY, load, moving, OMAR, one, papers, partner, planned, quoted, query, raw, refused, rule, sailing, say, separate, TARA, TO_DUBAI, type Wanted } from "./help";
 import { look as watchOver } from "../../lib/work/watch";
 import { tx } from "../../lib/db";
 
@@ -44,7 +44,7 @@ const CASES: Record<string, () => Promise<Case>> = {
 };
 
 describe("every rule in each of its modes", () => {
-  it("every rule is covered here", () => { expect([...Object.keys(CASES), "legal_papers", "space_approval", "bill_over", "reply_time", "silent_partner", "late_leg", "expiring_papers"].sort()).toEqual(RULES.map((r) => r.key).sort()); });
+  it("every rule is covered here", () => { expect([...Object.keys(CASES), "legal_papers", "second_check", "space_approval", "bill_over", "reply_time", "silent_partner", "late_leg", "expiring_papers"].sort()).toEqual(RULES.map((r) => r.key).sort()); });
   it.each(Object.entries(CASES))("%s", async (key, make) => {
     const was = await one("select mode, override_permission needs, name from rules where key=$1", [key]), needs = was.needs || "plan.approve", go = (c: Case, who: number, reason = "") => raw(who, c.does, c.args, reason);
     // Changing a price by hand, and starting over at other vendors, always takes a reason. It says nothing about the rule.
@@ -71,6 +71,11 @@ describe("every rule in each of its modes", () => {
   it("legal papers can't be switched off, and no reason gets past them", async () => {
     await refused(rule("legal_papers", "off"), 403); const l = await planned(); await refused(act(settles, "leg.release", { id: l.leg }, "I insist"), 409, /Not verified yet/);
     const [d] = await query("select id from load_documents where load_id=$1 and legal and phase='dispatch'", [l.id]); await papers(l.id); await query("update load_documents set expires_on=current_date-2 where id=$1", [d.id]); await refused(act(settles, "leg.release", { id: l.leg }), 409, /expired/);
+  });
+  it("whoever adds a legal paper should not verify it", async () => {
+    const add = async () => { const l = await planned(), [d] = await query("select id, kind from load_documents where load_id=$1 and legal and phase='dispatch' order by id", [l.id]); await act(TARA, "paper.record", { load_id: l.id, kind: d.kind, number: "77" }); return { id: d.id, ok: true }; };
+    expect((await raw(TARA, "paper.verify", await add())).warnings).toHaveLength(1); expect((await raw(FARAH, "paper.verify", await add())).warnings).toHaveLength(0);
+    await rule("second_check", "stop"); const a = await add(); await refused(act(TARA, "paper.verify", a), 409, /yourself/); await act(TARA, "paper.verify", { ...a, ok: false, note: "Blurred" }); await act(FARAH, "paper.verify", await add()); await rule("second_check", "warn");
   });
   it("shared space needs a second look only when the rule says so", async () => {
     await query("update personas set permissions=$2 where id=$1", [limited, JSON.stringify(ALL_PERMISSIONS.filter((p) => p !== "plan.approve"))]);
