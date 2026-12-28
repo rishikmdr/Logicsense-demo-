@@ -104,9 +104,12 @@ function plainIssue(e: z.ZodError) {
   return label ? `Check "${label}": ${i.message}` : i.message;
 }
 
+/** Check details without saving anything, for the import preview. */
+export function check(name: string, raw: unknown) { const p = commands.get(name)!.schema.safeParse(raw); if (!p.success) throw new Problem(plainIssue(p.error), 422); }
 export async function execute(name: string, raw: unknown, user: User, reason = "", approved: string[] = []): Promise<Row> {
   const cmd = commands.get(name);
   if (!cmd) throw new Problem("That action doesn't exist.", 404);
+  if (user.must_change_password && name !== "password.change") throw new Problem("Choose a new password first.", 403, { mustChange: true });
   if (cmd.permission) {
     const any = Array.isArray(cmd.permission) ? cmd.permission : [cmd.permission];
     if (!any.some((p) => user.permissions.includes(p))) throw new Problem(`You don't have permission to do this. It needs "${PERMISSION_LABEL[any[0]] ?? any[0]}".`, 403);

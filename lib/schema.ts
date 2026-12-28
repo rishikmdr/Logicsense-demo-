@@ -200,4 +200,31 @@ create trigger history_no_change before update or delete on history for each row
 create trigger history_no_truncate before truncate on history for each statement execute function history_is_permanent();
 `,
   },
+  {
+    id: "002_money",
+    sql: `
+create view load_money as
+select l.id load_id, l.price + coalesce(ch.billable,0) revenue,
+  (case when coalesce(g.n,0)=0 then coalesce(q.cost_inr,0)
+        when l.stage in ('delivered','invoiced','closed') or (g.starts and g.ends) then g.cost + coalesce(q.extras,0)
+        else greatest(coalesce(q.cost_inr,0), g.cost + coalesce(q.extras,0)) end) + coalesce(ch.spent,0) + coalesce(cl.lost,0) cost
+from loads l
+left join lateral (select cost_inr, (select coalesce(sum((e->>'amount')::numeric),0) from jsonb_array_elements(breakdown->'extras') e) extras from quotes where load_id=l.id and status='accepted' order by version desc limit 1) q on true
+left join lateral (select count(*) n, sum(coalesce((select sum(coalesce(b.approved,b.billed)) from partner_bills b where b.leg_id=x.id and b.status<>'disputed'), x.agreed_cost)) cost, bool_or(x.from_id=l.origin_id) and l.stage<>'booked' starts, bool_or(x.to_id=l.dest_id) ends from legs x where x.status<>'cancelled' and (x.load_id=l.id or x.load_id in (select id from loads k where k.parent_id=l.id))) g on true
+left join lateral (select sum(amount) spent, sum(amount) filter (where bill_vendor) billable from charges c where c.load_id=l.id or c.load_id in (select id from loads k where k.parent_id=l.id)) ch on true
+left join lateral (select sum(settled) lost from claims where load_id=l.id and against='us' and status='settled') cl on true
+where l.parent_id is null and l.price is not null;
+create index on loads(parent_id);
+create index on loads(delivered_at);
+create index on messages(enquiry_id);
+create index on partner_bills(leg_id);
+create index on charges(load_id);
+create index on quotes(load_id);
+create index on invoices(load_id);
+create index on alerts(load_id);
+create index on allocations(voyage_id);
+create index on quote_recipients(vendor_id);
+create index on handovers(created_at);
+`,
+  },
 ];
