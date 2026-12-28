@@ -38,12 +38,17 @@ export const mb = (n: number) => (n > 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Ma
 export function vendorsOf(l: Any): Any[] { const m = new Map<number, Any>(); for (const e of l.enquiries) if (e.vendor_id && !["withdrawn", "lost"].includes(e.status)) m.set(e.vendor_id, e); return [...m.values()]; }
 
 /** Everything that would stop, or need approval for, a leg leaving. The server checks again. */
+/** The leg that came back and has not been sent again yet. The cargo is where that leg started. */
+export function cameBack(l: Any, loadId: number = l.id): Any | null {
+  const own = l.legs.filter((g: Any) => g.load_id === loadId);
+  return own.findLast((g: Any, i: number) => g.outcome === "returned" && own[i + 1]?.from_id !== g.from_id) ?? null;
+}
 export function releaseBlocks(l: Any, g: Any | null, partner?: Any): { stop: string[]; ask: string[] } {
   const stop: string[] = [], ask: string[] = [], out = (d: Any) => d.expires_on && d.expires_on < day0(), bad = (legal: boolean) => l.docs.filter((d: Any) => d.phase === "dispatch" && d.legal === legal && (d.status !== "verified" || out(d))).map((d: Any) => d.kind + (out(d) ? " (expired)" : d.status === "received" ? " (not verified)" : d.status === "rejected" ? " (rejected)" : " (missing)"));
   const legal = bad(true), own = bad(false), checks = l.checks.filter((k: Any) => k.phase === "dispatch" && !k.done).map((k: Any) => k.name.toLowerCase());
   if (legal.length) stop.push(`Legal papers: ${legal.join(", ")}.`); if (own.length) ask.push(`Company papers: ${own.join(", ")}.`); if (checks.length) ask.push(`Checks not done: ${checks.join(", ")}.`);
   if (g) {
-    if (!g.partner_id) stop.push("No partner has been chosen for this leg."); const before = l.legs.find((x: Any) => x.load_id === g.load_id && x.seq < g.seq && x.status !== "done"); if (before) stop.push(`Leg ${before.seq} is not finished yet.`);
+    if (!g.partner_id) stop.push("No partner has been chosen for this leg."); const before = l.legs.find((x: Any) => x.load_id === g.load_id && x.seq < g.seq && x.status !== "done"); if (before) stop.push(`Leg ${before.seq} is not finished yet.`); const back = cameBack(l, g.load_id); if (back && back.seq < g.seq) stop.push(`The cargo came back to ${short(back.from)}. Add a leg from there first.`);
     if (partner) { stop.push(...(partner.problems?.stop ?? [])); ask.push(...(partner.problems?.checks ?? [])); }
     if (l.allocations.some((a: Any) => a.leg_id === g.id && a.status === "proposed")) stop.push("The shared space has not been approved yet.");
   }

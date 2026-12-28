@@ -339,6 +339,8 @@ command({
     if (!["planned", "moving"].includes(l.stage)) throw new Problem(`This load is ${l.stage}.`, 409);
     const [prev] = await c.q("select seq from legs where load_id=$1 and seq<$2 and status not in ('done','cancelled') order by seq desc limit 1", [l.id, g.seq]);
     if (prev) throw new Problem(`Leg ${prev.seq} is not finished yet.`, 409);
+    const [before] = await c.q("select g.outcome, g.from_id, o.name from legs g join locations o on o.id=g.from_id where g.load_id=$1 and g.seq<$2 and g.status<>'cancelled' order by g.seq desc limit 1", [g.load_id, g.seq]);
+    if (before?.outcome === "returned" && before.from_id !== g.from_id) throw new Problem(`The cargo came back to ${before.name}. Add a leg from there first.`, 409);
     if (g.voyage_id) { const [x] = await c.q("select status from allocations where leg_id=$1 and status<>'released'", [a.id]); if (x?.status === "proposed") throw new Problem("The shared space has not been approved yet.", 409); }
     await dispatchProblems(c, g, l); await c.enforce(l.id);
     if (g.planned_start && +new Date(g.planned_start) - Date.now() > 36 * 36e5) c.warnings.push(`This leg was planned to leave ${Math.round((+new Date(g.planned_start) - Date.now()) / 864e5)} days from now. Check with the partner that the cargo has really left.`);
@@ -351,6 +353,8 @@ command({
     await c.log("leg.released", "leg", a.id, `${l.ref}: leg ${g.seq} released from ${o.name}`, { loadId: l.id, reason: c.reason });
   },
 });
+/** Asks for the proof of delivery, unless it is already on the load. */
+async function askProof(c: Ctx, loadId: number) { const [d] = await c.q("select count(*) n, count(*) filter (where status not in ('received','verified')) missing from load_documents where load_id=$1 and phase='delivery'", [loadId]); c.warnings.push(+d.n && !+d.missing ? "Delivered. The proof of delivery is already on the load." : "Delivered. Add the signed proof of delivery so accounts can invoice."); }
 /** When no leg is left to run and the last one ended at the destination, the load has arrived. */
 export async function deliverIfDone(c: Ctx, loadId: number) {
   const l = await c.load(loadId); if (l.stage !== "moving") return;
@@ -359,7 +363,7 @@ export async function deliverIfDone(c: Ctx, loadId: number) {
   const left = await c.q("select name from load_checks where load_id=$1 and phase='delivery' and not done", [loadId]);
   await c.check("cargo_checks", left.length > 0, `Checks at delivery not done: ${left.map((x) => x.name.toLowerCase()).join(", ")}.`); await c.enforce(loadId);
   await c.q("update loads set stage='delivered', delivered_at=now(), delivery_result=case when delivery_result='' then 'complete' else delivery_result end, delivered_qty=coalesce(qty_confirmed,qty_max), updated_at=now() where id=$1", [loadId]); await bumpParent(c, l);
-  await c.log("load.delivered", "load", loadId, `${l.ref}: delivered, no legs left to run`, { loadId }); c.warnings.push("Delivered. Add the signed proof of delivery so accounts can invoice.");
+  await c.log("load.delivered", "load", loadId, `${l.ref}: delivered, no legs left to run`, { loadId }); await askProof(c, l.id);
 }
 export async function bumpParent(c: { q: Q }, l: Row) {
   if (!l.parent_id) return;
@@ -455,7 +459,7 @@ command({
     await c.q("insert into tracking_events(load_id, leg_id, type, place, lat, lon, source, note, created_by) values ($1,$2,$3,$4,$5,$6,'person',$7,$8)", [l.id, a.id, back ? "note" : delivered ? "delivered" : "arrived", d.name, d.lat, d.lon, [back && "The cargo came back", amount, a.received_by && `Received by ${a.received_by}`, a.note].filter(Boolean).join(". "), c.user.id]);
     await c.q("update alerts set status='resolved', resolution='The leg finished', resolved_at=now() where leg_id=$1 and status<>'resolved' and area in ('movement','port')", [a.id]);
     if (a.outcome === "short" || a.outcome === "damaged") await raise(c.q, { dedupe: `arrival:${a.id}`, area: "cargo", severity: a.outcome === "damaged" ? "critical" : "serious", title: `${l.ref}: ${a.outcome === "damaged" ? "cargo arrived damaged" : `only ${amount}`}, ${d.name}`, detail: a.note, suggestion: "Keep the delivery papers and photos, open a claim, and agree with the vendor what will be invoiced.", load_id: l.id, leg_id: a.id, partner_id: g.partner_id, branch_id: l.branch_id });
-    if (delivered) { await c.q("update loads set stage='delivered', delivered_at=now(), delivery_result=$2, delivered_qty=$3, updated_at=now() where id=$1", [l.id, a.outcome, a.outcome === "short" ? a.delivered_qty : total]); await bumpParent(c, l); c.warnings.push("Delivered. Add the signed proof of delivery so accounts can invoice."); }
+    if (delivered) { await c.q("update loads set stage='delivered', delivered_at=now(), delivery_result=$2, delivered_qty=$3, updated_at=now() where id=$1", [l.id, a.outcome, a.outcome === "short" ? a.delivered_qty : total]); await bumpParent(c, l); await askProof(c, l.id); }
     if (back) {
       // The cargo is where this leg started. It waits for a new plan, or for the load to be cancelled.
       await c.q("update loads set stage='planned', updated_at=now() where id=$1 and stage='moving' and not exists (select 1 from legs where load_id=$1 and (status in ('released','moving','held') or (status='done' and outcome<>'returned')))", [l.id]);

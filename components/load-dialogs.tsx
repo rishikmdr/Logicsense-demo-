@@ -6,7 +6,7 @@ import { Plus, Trash2 } from "lucide-react";
 import { convert, qty } from "@/lib/words";
 import { UNITS } from "@/lib/catalog";
 import { Button, cash, date, dateTime, Field, inr, Modal, MODE, Note, num, Picker, QaStamp, Segments, upload, useApp, useView, type Any } from "./ui";
-import { day0, EVENT, Form, fromBox, quantity, releaseBlocks, short, Tick, toBox, useFields, useLoad, vendorsOf } from "./load-kit";
+import { cameBack, day0, EVENT, Form, fromBox, quantity, releaseBlocks, short, Tick, toBox, useFields, useLoad, vendorsOf } from "./load-kit";
 
 type P = { x: Any; close: () => void };
 export function LoadDialogs({ kind, x, close }: { kind: string } & P) { const D = ALL[kind]; return D ? <D x={x} close={close} /> : null; }
@@ -92,8 +92,8 @@ function Response({ x, close }: P) {
 
 /* ---------- Movement ---------- */
 function Leg({ x, close }: P) {
-  const { l, run, seesCost } = useLoad(), { lists } = useApp(), g = x.id ? x : null, last = l.legs.filter((k: Any) => k.load_id === l.id).at(-1);
-  const [v, set] = useFields({ mode: g?.mode ?? "road", partner_id: g?.partner_id ?? null, vehicle_id: g?.vehicle_id ?? null, from_id: g?.from_id ?? last?.to_id ?? l.origin_id, to_id: g?.to_id ?? (last?.to_id === l.dest_id ? null : l.dest_id), planned_start: toBox(g?.planned_start ?? last?.planned_end), planned_end: toBox(g?.planned_end), agreed_cost: g?.agreed_cost != null ? String(g.agreed_cost) : "", vehicle_no: g?.vehicle_no ?? "", driver_name: g?.driver_name ?? "", driver_phone: g?.driver_phone ?? "", update_every_hours: g?.update_every_hours ?? 12 } as Any);
+  const { l, run, seesCost } = useLoad(), { lists } = useApp(), g = x.id ? x : null, last = l.legs.filter((k: Any) => k.load_id === l.id).at(-1), back = cameBack(l);
+  const [v, set] = useFields({ mode: g?.mode ?? back?.mode ?? "road", partner_id: g?.partner_id ?? null, vehicle_id: g?.vehicle_id ?? null, from_id: g?.from_id ?? back?.from_id ?? last?.to_id ?? l.origin_id, to_id: g?.to_id ?? back?.to_id ?? (last?.to_id === l.dest_id ? null : l.dest_id), planned_start: toBox(g?.planned_start ?? (back ? new Date().toISOString() : last?.planned_end)), planned_end: toBox(g?.planned_end), agreed_cost: g?.agreed_cost != null ? String(g.agreed_cost) : "", vehicle_no: g?.vehicle_no ?? "", driver_name: g?.driver_name ?? "", driver_phone: g?.driver_phone ?? "", update_every_hours: g?.update_every_hours ?? 12 } as Any);
   const places = lists.places.map((p: Any) => ({ id: p.id, name: p.name, sub: p.country })), partners = lists.partners.filter((p: Any) => p.kinds.includes(v.mode) && (p.status === "active" || p.id === v.partner_id)).map((p: Any) => ({ id: p.id, name: p.name })), tied = !!g?.voyage_id, going = g && g.status !== "planned", ours = v.mode === "road" && !tied ? ownVehicles(lists, g?.vehicle_id) : [];
   return <Form title={g ? `Change leg ${g.seq}` : "Add a leg"} action={g ? "Save the leg" : "Add the leg"} wide ready={!!v.from_id && !!v.to_id} onClose={close} submit={() => run("leg.save", { id: g?.id, load_id: l.id, ...v, planned_start: fromBox(v.planned_start), planned_end: fromBox(v.planned_end), agreed_cost: seesCost ? v.agreed_cost : "" }, { done: g ? "Leg saved" : "Leg added" })}>
     {tied && <Note tone="info">This leg is on {g.voyage}. To change its partner or places, give the space back first.</Note>}

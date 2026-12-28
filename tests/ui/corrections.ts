@@ -27,6 +27,11 @@ const view = async (p: Page, name: string, q: Record<string, string | number> = 
     const { l } = await pick("moving", (l) => last(l) && l.checks.every((k: any) => k.phase !== "delivery" || k.done) && last(l)); await open(head, l.id, "move"); await head.getByRole("button", { name: "Finish the leg" }).click(); const d = dialog(head); await d.getByText("Some is missing").click(); await d.getByLabel(/How much arrived/).fill("5"); await d.getByLabel("What happened?").fill("Two bundles missing"); await shot(head, "short"); await save(head, "Mark as delivered");
     const n = await view(head, "load", { id: l.id }); if (n.delivery_result !== "short") throw new Error(`result ${n.stage} ${n.delivery_result}`); await head.reload({ waitUntil: "networkidle" }); await shot(head, "short-after");
   });
+  await step("cargo comes back", async () => {
+    const { l, x } = await pick("moving", last); await open(head, l.id, "move"); await head.getByRole("button", { name: "Finish the leg" }).click(); const d = dialog(head); await d.getByText("It came back").click(); await d.getByLabel(/What happened|Why/).first().fill("Refused at the gate"); await save(head, "Record the return");
+    await head.getByText("Send the cargo again").first().waitFor(); await shot(head, "came-back"); await head.getByRole("button", { name: "Add a leg" }).first().click(); await shot(head, "came-back-leg"); await save(head, "Add the leg");
+    const n = (await view(head, "load", { id: l.id })).legs.filter((g: any) => g.load_id === l.id && g.status === "planned").at(-1); if (n?.from_id !== x.from_id || n?.to_id !== x.to_id) throw new Error(`new leg goes ${n?.from} to ${n?.to}, not ${x.from} to ${x.to}`);
+  });
   await step("correct and remove a charge", async () => {
     const { l } = await pick("delivered", (l) => !l.parent_id); await open(money, l.id, "money"); await money.getByRole("button", { name: "Add a charge" }).click(); await dialog(money).getByLabel("Amount, in rupees").fill("5000"); await save(money, "Add the charge");
     await money.getByRole("button", { name: "Correct" }).last().click(); await dialog(money).getByLabel("Amount, in rupees").fill("4500"); await dialog(money).getByLabel("What was wrong?").fill("Typed wrong"); await shot(money, "charge"); await save(money, "Save the correction"); await money.getByText("₹4,500").first().waitFor();

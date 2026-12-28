@@ -1,7 +1,7 @@
 "use client";
 /** The one thing this load needs now, in plain words, and the button that does it for people who may. */
 import { type Any } from "./ui";
-import { BAD_EVENT, latest, missingOf, releaseBlocks, short, day0, vendorsOf, type LoadPage } from "./load-kit";
+import { BAD_EVENT, cameBack, latest, missingOf, releaseBlocks, short, day0, vendorsOf, type LoadPage } from "./load-kit";
 
 export interface Step { title: string; why?: string; button?: string; blocked?: boolean; act?: () => unknown }
 export function nextStep({ l, me, can, open, go, run, batch, split }: LoadPage): Step | null {
@@ -27,6 +27,7 @@ export function nextStep({ l, me, can, open, go, run, batch, split }: LoadPage):
     const own = l.legs.filter((g: Any) => g.load_id === l.id), moving = own.find((g: Any) => ["moving", "held", "released"].includes(g.status)), next = own.find((g: Any) => g.status === "planned"), quoted = l.quotes.find((q: Any) => q.status === "accepted")?.breakdown?.legs?.length;
     if (!own.length) return { title: "Plan how it moves", why: quoted ? "The accepted quote already has the legs. You can change them afterwards." : "Add each leg with its partner and dates.", ...may(can("plan.edit"), quoted ? "Plan from the quote" : "Add the first leg", () => (quoted ? run("plan.from_quote", { load_id: l.id }, { done: (r) => `Planned ${r.legs} leg${r.legs === 1 ? "" : "s"} from the quote` }).then((r) => { if (r) go("move"); }) : open("leg"))) };
     if (moving) { const last = l.events.find((e: Any) => e.leg_id === moving.id), bad = last && BAD_EVENT.includes(last.type); return moving.status === "held" || bad ? { title: `Leg ${moving.seq} has a problem`, why: last?.note || "Find out what is wrong, then add an update.", ...may(can("track.update"), "Add an update", () => open("update", moving)) } : { title: `Leg ${moving.seq} is on its way to ${short(moving.to)}`, why: "Add updates as they come. Finish the leg when the cargo arrives.", ...may(can("track.update", "dispatch.release"), last?.type === "arrived" ? "Finish the leg" : can("track.update") ? "Add an update" : "Finish the leg", () => open(last?.type !== "arrived" && can("track.update") ? "update" : "finish", moving)) }; }
+    const back = cameBack(l); if (back) return { title: "Send the cargo again", why: `Leg ${back.seq} came back. The cargo is in ${short(back.from)}. Add a new leg from there, or end the load.`, ...may(can("plan.edit"), "Add a leg", () => open("leg")) };
     if (next) {
       const b = releaseBlocks(l, next), first = !own.some((g: Any) => g.status === "done");
       if (first && b.stop.some((s) => s.startsWith("Legal papers"))) { const check = l.docs.some((d: Any) => d.phase === "dispatch" && d.legal && d.status === "received") && !l.docs.some((d: Any) => d.phase === "dispatch" && d.legal && ["missing", "rejected"].includes(d.status)); return { title: check ? "Verify the papers" : "Collect the papers", why: "Cargo can't leave until every legal paper is verified.", ...may(can(check ? "docs.verify" : "docs.add"), check ? "Verify papers" : "Add papers", () => go("papers")) }; }

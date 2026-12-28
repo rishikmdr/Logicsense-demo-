@@ -81,6 +81,12 @@ describe("what can happen on the way", () => {
     expect(await one("select title, severity from alerts where dedupe=$1", [`arrival:${b.id}`])).toMatchObject({ title: expect.stringMatching(/only 18 tonnes of 20 tonnes arrived/), severity: "serious" });
     const d = await moving(); await papers(d.id, "delivery"); await act(TARA, "leg.finish", { id: d.leg, outcome: "damaged", note: "Crushed corners" }); expect(await load(d.id)).toMatchObject({ stage: "delivered", delivery_result: "damaged", delivered_qty: 20 });
   });
+  it("after the first leg comes back, the second can't leave until the cargo is sent again", async () => {
+    const l = await booked(), at = await load(l.id), p = await partner("Garuda Roadways"), mid = (await one("select id from locations where id not in ($1,$2) and kind='city' limit 1", [at.origin_id, at.dest_id])).id, leg = (from_id: number, to_id: number) => act(TARA, "leg.save", { load_id: l.id, mode: "road", partner_id: p, from_id, to_id, agreed_cost: 1 });
+    const a = await leg(at.origin_id, mid), b = await leg(mid, at.dest_id); await papers(l.id); await act(TARA, "leg.release", { id: a.id }); await act(TARA, "leg.finish", { id: a.id, outcome: "returned", note: "Road closed" });
+    await refused(act(TARA, "leg.release", { id: b.id }), 409, /came back to/);
+    const again = await leg(at.origin_id, mid); await act(TARA, "leg.release", { id: again.id }); await act(TARA, "leg.finish", { id: again.id }); await papers(l.id, "delivery"); await act(TARA, "leg.release", { id: b.id }); expect(await act(TARA, "leg.finish", { id: b.id })).toEqual({ delivered: true });
+  });
   it("cargo that comes back can be sent again, or the booking cancelled with a charge", async () => {
     const l = await moving(), at = await load(l.id); await refused(act(TARA, "load.end", { id: l.id, as: "cancelled", why: "Vendor stopped it" }), 409, /mark it as returned/);
     expect(await act(TARA, "leg.finish", { id: l.leg, outcome: "returned", note: "Refused at the gate" })).toEqual({ delivered: false, returned: true }); expect((await load(l.id)).stage).toBe("planned");
