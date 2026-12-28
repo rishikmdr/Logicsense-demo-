@@ -1,3 +1,4 @@
+import { ruleWork } from "../ai/team";
 import { z } from "zod";
 import { cash, command, Ctx, id, inr, money, optNum, Problem, r2, text, today } from "../core";
 import type { Q, Row } from "../db";
@@ -5,6 +6,8 @@ import { UNITS } from "../catalog";
 import { travelKm } from "../geo";
 import { convert, qty } from "../words";
 import { closeAlert, sendAll, writeOut } from "./enquiries";
+import { marginOf, priceFor } from "./formula";
+export { marginOf, priceFor } from "./formula";
 
 const TRUCK_T = 24, BOX_T = 26, BOX_CBM = 58;
 /** How many of the rate's unit this load is. Returns null when it cannot be known, never a guess. */
@@ -29,10 +32,6 @@ export async function settings(q: Q) {
   const rows = await q("select key, value from settings"), s = Object.fromEntries(rows.map((r) => [r.key, r.value]));
   return { fx: { INR: 1, ...(s.fx ?? {}) } as Record<string, number>, margin: (s.margin ?? { target: 14 }) as { target: number }, quote_days: Number(s.quote_days ?? 7), tax_pct: Number(s.tax_pct ?? 0), company: (s.company ?? { name: "Example Logistics" }) as Row, features: (s.features ?? {}) as Row };
 }
-/** One written method: margin is a share of the selling price. Price = cost ÷ (1 − margin). */
-export const priceFor = (cost: number, marginPct: number) => Math.ceil(cost / (1 - marginPct / 100) / 10) * 10;
-export const marginOf = (price: number, cost: number) => (price > 0 ? r2(((price - cost) / price) * 100) : -100);
-
 async function extrasFor(q: Q, base: number, modes: string[], tags: string[], quantity: number): Promise<{ name: string; amount: number }[]> {
   const sc = await q("select * from surcharges where active order by id");
   return sc.filter((s) => (!s.mode || modes.includes(s.mode)) && (!s.applies_to.length || s.applies_to.some((t: string) => tags.includes(t)))).map((s) => ({ name: s.name as string, amount: r2(s.kind === "percent" ? (base * s.value) / 100 : s.kind === "per_unit" ? s.value * quantity : s.value) }));
@@ -112,6 +111,14 @@ command({
     const min = await c.rule("min_margin"), margin = marginOf(price, cost);
     await c.check("min_margin", margin < (min.params.percent ?? 0), "This price is below the company's minimum margin.");
     await c.enforce(l.id);
+    const legSum = r2(legs.reduce((n, g) => n + g.cost, 0) + extras.reduce((n, e) => n + e.amount, 0));
+    const held = await ruleWork(c.q, { agent: "pricing", task: `Priced ${l.ref} for ${qty(quantity, l.unit)}`, load_id: l.id, user_id: c.user.id, checks: [
+      { name: "Legs and surcharges add up to the cost", test: () => !a.manual_cost && Math.abs(legSum - cost) > 1 && "The legs and surcharges do not add up to the cost." },
+      { name: "The route is complete", test: () => legs.some((g, i) => i > 0 && legs[i - 1].to_id !== g.from_id) || (legs.length > 0 && (legs[0].from_id !== l.origin_id || legs.at(-1)!.to_id !== l.dest_id)) ? "The legs do not join up from start to destination." : null },
+      { name: "The margin is right", test: () => Math.abs((1 - cost / price) * 100 - margin) > 0.1 && "The margin does not match the price and cost." },
+      { name: "The calculated price meets the target", test: () => a.price == null && marginOf(suggested, cost) < s.margin.target - 0.6 && "The calculated price is below the target margin." },
+      { name: "The price is still valid", test: () => until < today() && "The price has already ended." }] });
+    if (held.length) throw new Problem(`The QA agent held this price back. ${held[0]}`, 409, { held: true });
     await c.q("update quotes set status='superseded' where load_id=$1 and status in ('ready','sent')", [l.id]);
     const [{ v }] = await c.q("select coalesce(max(version),0)+1 v from quotes where load_id=$1", [l.id]), ref = await c.ref("quote");
     const breakdown = { legs, extras, manual: a.manual_cost ? a.manual_source : null, suggested_inr: suggested };

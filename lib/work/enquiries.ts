@@ -2,6 +2,7 @@ import { z } from "zod";
 import { command, Ctx, id, MODES, optDay, optId, optNum, Problem, r2, text, today, when, type User } from "../core";
 import { query, type Q, type Row } from "../db";
 import { judge, readMessage, type Asked, type Candidate, type Judgement, type Reading, type ReadBy } from "../ai/reader";
+import { linkRun, outgoingProblems, ruleWork, TEAM, type AgentKey, type Stamp } from "../ai/team";
 import { UNITS } from "../catalog";
 import { convert, qty, quantityText } from "../words";
 import { deliver } from "../connect/send";
@@ -82,8 +83,13 @@ command({
   },
   after: sendAll,
 });
+/** Messages the agents write themselves. Messages a person writes pass the same privacy check. */
+const AUTHOR: Record<string, AgentKey> = { quote: "pricing", ask_update: "tracking" };
 /** Store an outgoing message. It leaves only after the transaction is safely saved. */
 export async function writeOut(c: { q: Q; user: User }, o: { channel: string; to: string; name: string; subject: string; body: string; vendor_id?: number | null; partner_id?: number | null; load_id?: number | null; leg_id?: number | null; enquiry_id?: number | null; reply_to?: number | null; purpose: string }): Promise<number> {
+  const author = AUTHOR[o.purpose], problems = await outgoingProblems(c.q, { ...o, own: !!author });
+  if (author) await ruleWork(c.q, { agent: author, task: `Wrote "${o.subject.slice(0, 100)}"`, load_id: o.load_id, message_id: o.reply_to, user_id: c.user.id, checks: [{ name: "Nothing about other vendors, clients, cost or profit", test: () => problems[0] }, { name: "Nothing is missing from the text", test: () => problems[1] }] });
+  if (problems.length) throw new Problem(`The QA agent stopped this message. ${problems[0]} Change the text and try again.`, 409, { held: true, problems });
   const channel = ["email", "whatsapp"].includes(o.channel) ? o.channel : o.to.includes("@") ? "email" : o.to ? "whatsapp" : "phone";
   const [r] = await c.q("insert into messages(channel, direction, sender_name, sender_address, recipient, subject, body, vendor_id, partner_id, load_id, leg_id, enquiry_id, reply_to_id, purpose, status, delivery, created_by) values ($1,'out',$2,'',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'sent','waiting',$13) returning id",
     [channel, c.user.name, o.to, o.subject, o.body, o.vendor_id ?? null, o.partner_id ?? null, o.load_id ?? null, o.leg_id ?? null, o.enquiry_id ?? null, o.reply_to ?? null, o.purpose, c.user.id || null]);
@@ -120,14 +126,14 @@ export async function missingFrom(q: Q, f: Partial<Filled>): Promise<string[]> {
 }
 command({
   name: "message.read", title: "Read a message", permission: "inbox.work", schema: z.object({ id }),
-  async prepare(a) {
+  async prepare(a, u) {
     const [m] = await query("select * from messages where id=$1 and direction='in'", [a.id]);
     if (!m) throw new Problem("That message no longer exists.", 404);
-    return readMessage(m.subject, `${m.body}\n${await attachedText(a.id)}`, today());
+    return readMessage(m.subject, `${m.body}\n${await attachedText(a.id)}`, today(), a.id, u.id);
   },
-  async run(c, a, p: { reading: Reading; by: ReadBy }) {
+  async run(c, a, p: { reading: Reading; by: ReadBy; stamp?: Stamp }) {
     const fields = await toFields(c.q, p.reading), missing = await missingFrom(c.q, fields);
-    const extraction = { kind: p.reading.kind, company: p.reading.company, by: p.by, fields, missing };
+    const extraction = { kind: p.reading.kind, company: p.reading.company, by: p.by, stamp: p.stamp, fields, missing };
     await c.q("update messages set extraction=$2, owner_id=coalesce(owner_id,$3) where id=$1", [a.id, JSON.stringify(extraction), c.user.id]);
     return extraction;
   },
@@ -171,10 +177,11 @@ async function names(q: Q, f: { cargo_type_id: number | null; origin_id: number 
   const [r] = await q("select (select name from cargo_types where id=$1) t, (select name from locations where id=$2) o, (select name from locations where id=$3) d", [f.cargo_type_id, f.origin_id, f.dest_id]);
   return r;
 }
-async function think(f: any, exceptEnquiry = 0): Promise<Judgement> {
+async function think(f: any, exceptEnquiry = 0, userId: number | null = null): Promise<Judgement> {
   const n = await names(query, f), { list, past } = await candidates(query, f, exceptEnquiry);
   const asked: Asked = { cargo_type: n.t, cargo_text: f.cargo_text, raw: f.raw_text ?? "", quantity: f.quantity, unit: f.unit, origin: n.o ?? (f.origin_text || null), destination: n.d ?? (f.dest_text || null), ready_on: f.ready_on, answers: f.answers ?? {} };
-  return judge(asked, list, past);
+  const vendors = (await query("select name from vendors")).map((v) => v.name as string);
+  return judge(asked, list, past, { vendors, message_id: f.message_id, user_id: userId, trace: f.message_id ? `message:${f.message_id}` : undefined });
 }
 
 export async function insertEnquiry(c: Ctx, a: CreateArgs, readBy: string): Promise<Row> {
@@ -226,13 +233,14 @@ export async function recordJudgement(c: Ctx, e: Row, j: Judgement): Promise<Row
   await c.q("update matches set status='superseded' where enquiry_id=$1 and status='open'", [e.id]);
   const [cand] = j.load_ref ? await c.q("select id, ref, stage from loads where ref=$1", [j.load_ref]) : [];
   const near = cand && OPEN.includes(cand.stage) && cand.id !== e.load_id ? cand : null, open = near && j.verdict !== "different";
-  const [m] = await c.q("insert into matches(enquiry_id, load_id, verdict, sureness, summary, reasons_for, reasons_against, ask, judged_by, status, escalated) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning *",
-    [e.id, near?.id ?? null, j.verdict, j.sureness, j.summary, JSON.stringify(j.reasons_for), JSON.stringify(j.reasons_against), j.ask, j.by, open ? "open" : "different", !!open && j.verdict === "unsure"]);
+  const [m] = await c.q("insert into matches(enquiry_id, load_id, verdict, sureness, summary, reasons_for, reasons_against, ask, judged_by, status, escalated, stamp) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) returning *",
+    [e.id, near?.id ?? null, j.verdict, j.sureness, j.summary, JSON.stringify(j.reasons_for), JSON.stringify(j.reasons_against), j.ask, j.by, open ? "open" : "different", !!open && j.verdict === "unsure", j.stamp ? JSON.stringify(j.stamp) : null]);
+  await linkRun(c.q, j.stamp, { load_id: e.load_id });
   return { ...m, load_ref: near?.ref ?? null };
 }
 command({
   name: "enquiry.create", title: "Create an enquiry", permission: "inbox.work", schema: createSchema,
-  prepare: (a) => think(a),
+  prepare: (a, u) => think(a, 0, u.id),
   async run(c, a, j: Judgement) {
     let readBy = "person";
     if (a.message_id) {

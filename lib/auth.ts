@@ -1,26 +1,14 @@
-import { createHash, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { cookies } from "next/headers";
 import { query } from "./db";
 import { Problem, type User } from "./core";
 import type { Row } from "./db";
+import { checkPassword } from "./password";
+export { checkPassword, hashPassword, passwordProblem } from "./password";
 
 const COOKIE = "logisense_session";
 const HOURS = Number(process.env.SESSION_HOURS ?? 12);
 export const sha = (v: string) => createHash("sha256").update(v).digest("hex");
-const derive = (pw: string, salt: Buffer) => new Promise<Buffer>((ok, no) => scrypt(pw, salt, 64, { N: 16384, r: 8, p: 1 }, (e, k) => (e ? no(e) : ok(k))));
-
-export async function hashPassword(pw: string) { const salt = randomBytes(16); return `${salt.toString("hex")}:${(await derive(pw, salt)).toString("hex")}`; }
-export async function checkPassword(pw: string, stored: string) {
-  const [salt, key] = stored.split(":");
-  const want = Buffer.from(key ?? "", "hex"), got = await derive(pw, Buffer.from(salt ?? "", "hex"));
-  return want.length === got.length && timingSafeEqual(want, got);
-}
-export function passwordProblem(pw: string) {
-  if (pw.length < 10) return "Use at least 10 characters.";
-  if (!/[a-z]/i.test(pw) || !/[0-9]/.test(pw)) return "Use letters and at least one number.";
-  return "";
-}
-
 export async function userById(id: number): Promise<User | null> {
   const [u] = await query(`select u.*, b.name branch from users u left join branches b on b.id=u.branch_id where u.id=$1 and u.active`, [id]);
   return u ? withPersonas(u) : null;
@@ -42,7 +30,15 @@ export async function signIn(email: string, password: string, agent: string) {
   await startSession(u.id, agent);
   return (await userById(u.id))!;
 }
+/** Without a database the example data lives in memory, and a hosted site may run several copies. Signed tokens let every copy recognise the same person. */
+const inMemory = () => !(process.env.DATABASE_URL || process.env.POSTGRES_URL);
+const secret = process.env.SESSION_SECRET || randomBytes(32).toString("hex");
+const sign = (v: string) => createHmac("sha256", secret).update(v).digest("base64url");
 export async function startSession(userId: number, agent: string) {
+  if (inMemory()) {
+    const v = `${userId}.${Date.now() + HOURS * 36e5}`; await query("update users set failed_logins=0, locked_until=null, last_login_at=now() where id=$1", [userId]);
+    return void (await cookies()).set(COOKIE, `${v}.${sign(v)}`, { httpOnly: true, sameSite: "lax", path: "/", secure: !!process.env.VERCEL, maxAge: HOURS * 3600 });
+  }
   const token = randomBytes(32).toString("base64url");
   await query("update users set failed_logins=0, locked_until=null, last_login_at=now() where id=$1", [userId]);
   await query("insert into sessions(token_hash, user_id, expires_at, user_agent) values ($1,$2,now()+make_interval(hours=>$3),$4)", [sha(token), userId, HOURS, agent.slice(0, 200)]);
@@ -57,6 +53,7 @@ export async function signOut() {
 export async function currentUser(): Promise<User | null> {
   const t = (await cookies()).get(COOKIE)?.value;
   if (!t) return null;
+  if (inMemory()) { const [id, exp, mac] = t.split("."), want = sign(`${id}.${exp}`); return mac && mac.length === want.length && timingSafeEqual(Buffer.from(mac), Buffer.from(want)) && +exp > Date.now() ? userById(+id) : null; }
   const [s] = await query("select user_id from sessions where token_hash=$1 and expires_at>now()", [sha(t)]);
   return s ? userById(s.user_id) : null;
 }

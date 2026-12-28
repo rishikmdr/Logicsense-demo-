@@ -227,4 +227,19 @@ create index on quote_recipients(vendor_id);
 create index on handovers(created_at);
 `,
   },
+  {
+    id: "003_agents",
+    sql: `
+create table agent_runs (
+  id serial primary key, trace text not null, agent text not null, task text not null, load_id int references loads(id) on delete set null,
+  message_id int references messages(id) on delete set null, user_id int references users(id) on delete set null,
+  worker text not null, qa text not null check (qa in ('passed','corrected','held')), qa_by text not null, attempts int not null, checks int not null default 0,
+  notes jsonb not null default '[]', ms int not null default 0, created_at timestamptz not null default now());
+create index on agent_runs(load_id); create index on agent_runs(created_at); create index on agent_runs(trace);
+alter table matches add column stamp jsonb;
+alter table ask_log add column stamp jsonb;
+alter table alerts add column run_id int;
+alter table messages add column run_id int;
+`,
+  },
 ];

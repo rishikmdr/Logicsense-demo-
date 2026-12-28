@@ -4,6 +4,7 @@ import type { Q, Row } from "../db";
 import { CANNOT_MIX, EVENT_TYPES } from "../catalog";
 import { km, type Pt } from "../geo";
 import { readUpdate, type PartnerUpdate } from "../ai/reader";
+import { linkRun, ruleWork, TEAM, type AgentKey } from "../ai/team";
 import { closeAlert, sendAll, writeOut } from "./enquiries";
 
 /* ---------------------------------- Partners ---------------------------------- */
@@ -97,6 +98,12 @@ command({
     await c.check("cargo_fit", fit.length > 0, `${v.name}: ${fit.join(". ")}.`);
     await c.check("port_cutoff", late.length > 0, `${v.name}: ${late.join(". ")}.`);
     await c.enforce(l.id);
+    const held = await ruleWork(c.q, { agent: "planning", task: `Put ${l.ref} on ${v.name}`, load_id: l.id, user_id: c.user.id, checks: [
+      { name: "It serves the route in order", test: () => !v.from_id || !v.to_id || v.from_id === v.to_id ? `${v.name} does not serve this route.` : null },
+      { name: "It leaves before it arrives", test: () => +new Date(v.arrives_port) <= +new Date(v.departs) && "The arrival is before the departure." },
+      { name: "The cost is worked out", test: () => !(v.cost > 0) && "No cost could be worked out." },
+      { name: "The weight still fits", test: () => !v.fits && !c.reason.trim() && !c.approved.length && `${v.name} no longer fits this load.` }] });
+    if (held.length) throw new Problem(`The QA agent held this plan back. ${held[0]}`, 409, { held: true });
     const rule = await c.rule("space_approval"), direct = rule.mode === "off" || rule.mode === "warn" || c.can("plan.approve");
     const [x] = await c.q("insert into allocations(voyage_id, load_id, weight_t, volume_cbm, status, cost_inr, saving_inr, reasons, proposed_by, approved_by) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id",
       [a.voyage_id, a.load_id, l.weight_t, l.volume_cbm ?? 0, direct ? "approved" : "proposed", v.cost, v.saving, JSON.stringify({ good: v.good, care: v.care, from_id: v.from_id, to_id: v.to_id }), c.user.id, direct ? c.user.id : null]);
@@ -286,8 +293,20 @@ export async function recordEvent(c: { q: Q; user: User }, a: { leg_id: number; 
   }
   return g;
 }
+const ALERT_AGENT: Record<string, AgentKey> = { enquiry: "intake", movement: "tracking", cargo: "tracking", port: "tracking", partner: "partner", money: "finance", claim: "finance" };
 export async function raise(q: Q, a: { dedupe: string; area: string; severity: string; title: string; detail?: string; suggestion?: string; load_id?: number | null; leg_id?: number | null; partner_id?: number | null; message_id?: number | null; voyage_id?: number | null; branch_id?: number | null; raised_by?: string }): Promise<number | null> {
-  const [r] = await q("insert into alerts(dedupe, area, severity, title, detail, suggestion, load_id, leg_id, partner_id, message_id, voyage_id, branch_id, raised_by) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) on conflict (dedupe) where status<>'resolved' do nothing returning id", [a.dedupe, a.area, a.severity, a.title, a.detail ?? "", a.suggestion ?? "", a.load_id ?? null, a.leg_id ?? null, a.partner_id ?? null, a.message_id ?? null, a.voyage_id ?? null, a.branch_id ?? null, a.raised_by ?? "system"]);
+  const by = a.raised_by ?? ALERT_AGENT[a.area] ?? "tracking", agent = by in TEAM ? (by as AgentKey) : null;
+  const [r] = await q("insert into alerts(dedupe, area, severity, title, detail, suggestion, load_id, leg_id, partner_id, message_id, voyage_id, branch_id, raised_by) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) on conflict (dedupe) where status<>'resolved' do nothing returning id", [a.dedupe, a.area, a.severity, a.title, a.detail ?? "", a.suggestion ?? "", a.load_id ?? null, a.leg_id ?? null, a.partner_id ?? null, a.message_id ?? null, a.voyage_id ?? null, a.branch_id ?? null, agent ? TEAM[agent].name : by]);
+  if (r && agent) {
+    // The QA agent checks the warning against the record it is about. A warning that fails is withdrawn before anyone sees it.
+    const [l] = a.load_id ? await q("select ref, stage from loads where id=$1", [a.load_id]) : [], named = /\bLD-\d+(?:-\d+)?/.exec(a.title)?.[0];
+    const bad = await ruleWork(q, { agent, task: `Warned: ${a.title}`, load_id: a.load_id, message_id: a.message_id, checks: [
+      { name: "It is about the right load", test: () => !!named && !!l && named !== l.ref && `The warning names ${named}, but belongs to ${l.ref}.` },
+      { name: "The load is still open", test: () => !!l && ["closed", "lost", "cancelled"].includes(l.stage) && a.area !== "money" && a.area !== "claim" && `${l.ref} is already ${l.stage}.` },
+      { name: "It is complete", test: () => (!a.title.trim() || /undefined|NaN|null/.test(`${a.title} ${a.detail ?? ""}`)) && "A detail is missing from the warning." },
+      { name: "It says what to do", test: () => !a.suggestion?.trim() && "The warning gives no next step." }] });
+    if (bad.length) { await q("delete from alerts where id=$1", [r.id]); return null; }
+  }
   return r?.id ?? null;
 }
 const TYPES = EVENT_TYPES.map((e) => e[0]).filter((t) => t !== "delivered") as [string, ...string[]];
@@ -297,10 +316,10 @@ command({
 });
 command({
   name: "track.read", title: "Read a partner's message", permission: "track.update", schema: z.object({ leg_id: id, body: text(4000).min(3, "Paste the message."), message_id: optId }),
-  prepare: (a) => readUpdate(a.body, today()),
+  prepare: (a, u) => readUpdate(a.body, today(), { message_id: a.message_id, user_id: u.id }),
   async run(c, a, u: PartnerUpdate) {
     const { load_id } = await c.one("select load_id from legs where id=$1", [a.leg_id]); const l = await c.load(load_id, true), type = u.type === "delivered" ? "arrived" : u.type;
-    await recordEvent(c, { leg_id: a.leg_id, type, place: u.place, eta: u.eta, temperature: u.temperature, note: a.body.slice(0, 1000), source: "message", message_id: a.message_id });
+    await recordEvent(c, { leg_id: a.leg_id, type, place: u.place, eta: u.eta, temperature: u.temperature, note: a.body.slice(0, 1000), source: "message", message_id: a.message_id }); await linkRun(c.q, u.stamp, { load_id: l.id });
     if (a.message_id) await c.q("update messages set status='closed', purpose='update', load_id=$2, leg_id=$3, answered_at=coalesce(answered_at,now()) where id=$1", [a.message_id, l.id, a.leg_id]), await closeAlert(c, `reply:${a.message_id}`, "Used as a tracking update");
     await c.log("track.read", "leg", a.leg_id, `${l.ref}: update read by ${u.by}: ${LABEL[type].toLowerCase()}`, { loadId: l.id }); return { ...u, type };
   },

@@ -3,6 +3,7 @@ import { Problem, r2, today, TZ, view, type User } from "../core";
 import { query, type Row } from "../db";
 import { STAGE_LABEL } from "../catalog";
 import { answer } from "../ai/claude";
+import { agentWork, strayFigures } from "../ai/team";
 import { convert } from "../words";
 import { num, seesProfit } from "./work";
 
@@ -74,6 +75,16 @@ const memo = new Map<string, { at: number; out: Row }>();
 view("company.summary", "company.view", async (u) => {
   const n = await companyNumbers(u, "year"), key = `${n.sees_profit}`, hit = memo.get(key); if (hit && Date.now() - hit.at < 6e5) return hit.out;
   const { months, breakdown, ...rest } = n, small = { ...rest, months, breakdown: Object.fromEntries(Object.entries(breakdown as Row).map(([k, v]) => [k, (v as Row[]).slice(0, 6)])), step_names: STAGE_LABEL };
-  const a = await answer("You write the morning summary for the head of a logistics company. Use only the figures given, never invent one. Money is in Indian rupees: write it as crore or lakh. Write 4 to 6 short points in plain, everyday English, one sentence each. Say what changed, what needs a decision, and where. Put the most important point first. If a figure is absent, do not mention it.", JSON.stringify(small), z.object({ points: z.array(z.string()) }), "low");
-  const out = a?.points.length ? { points: a.points.slice(0, 6), by: "Claude" } : plainSummary(n); memo.set(key, { at: Date.now(), out }); return out;
+  const { out: got, stamp } = await agentWork<{ points: string[] }>({
+    agent: "finance", task: "Wrote the company summary", user_id: u.id,
+    ai: (comments) => answer("You are the finance agent. You write the morning summary for the head of a logistics company. Use only the figures given, never invent one. Money is in Indian rupees: write it as crore or lakh. Write 4 to 6 short points in plain, everyday English, one sentence each. Say what changed, what needs a decision, and where. Put the most important point first. If a figure is absent, do not mention it.", JSON.stringify(small) + (comments ? `\n\nThe QA agent sent back your earlier summary. Fix:\n${comments}` : ""), z.object({ points: z.array(z.string()) }), "low"),
+    builtIn: () => ({ points: plainSummary(n).points }),
+    checks: [
+      { name: "There is something to say", test: (s) => !s.points.length && "The summary is empty." },
+      { name: "Every amount is in the figures", test: (s) => { const bad = strayFigures(s.points.join("\n"), small); return bad.length ? `${bad[0]} is not in the company's figures.` : null; } },
+      { name: "Profit only for people allowed to see it", test: (s) => !n.sees_profit && /\b(profit|margin)\b/i.test(s.points.join(" ")) && "It mentions profit to someone who may not see it." },
+    ],
+    review: { brief: "The finance agent wrote a short summary for the chief executive. Check every figure and comparison against the evidence.", evidence: JSON.stringify(small) },
+  });
+  const out = { points: got.points.slice(0, 6), by: stamp.by === "Claude" ? "Claude" : "built-in summary", stamp }; memo.set(key, { at: Date.now(), out }); return out;
 });

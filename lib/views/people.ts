@@ -1,6 +1,7 @@
 import { loadScope, today, view, type User } from "../core";
 import { query, type Q, type Row } from "../db";
 import { aiConnected, last, MODEL } from "../ai/claude";
+import { TEAM } from "../ai/team";
 import { shipStatus } from "../connect/ships";
 import { outside } from "../connect/send";
 import { settings } from "../work/pricing";
@@ -60,4 +61,16 @@ view("fleet", "fleet.manage", async () => {
   const [rows, fuel, service] = await Promise.all([query("select v.*, (select sum(litres) from fuel_entries f where f.vehicle_id=v.id) litres, (select sum(amount) from fuel_entries f where f.vehicle_id=v.id) fuel_cost, (select max(odometer_km)-min(odometer_km) from fuel_entries f where f.vehicle_id=v.id) km, (select sum(litres) from fuel_entries f where f.vehicle_id=v.id and f.id<>(select min(id) from fuel_entries x where x.vehicle_id=v.id)) used from vehicles v order by v.number"), query("select f.*, v.number from fuel_entries f join vehicles v on v.id=f.vehicle_id order by f.id desc limit 40"), query("select m.*, v.number from maintenance m join vehicles v on v.id=m.vehicle_id order by coalesce(m.due_on,m.done_on) desc limit 40")]);
   return { off: false, today: today(), fuel, service, rows: rows.map((r) => ({ ...r, km_per_litre: r.km && r.used ? Math.round((r.km / r.used) * 10) / 10 : null })) };
 });
-view("asked", "ai.ask", async (u) => query("select id, question, answer, answered_by, created_at from ask_log where user_id=$1 order by id desc limit 15", [u.id]));
+view("asked", "ai.ask", async (u) => query("select id, question, answer, answered_by, stamp, created_at from ask_log where user_id=$1 order by id desc limit 15", [u.id]));
+
+/** The agents at work: who did what, and what the QA agent said. Shows only the task and the checks, never the content. */
+view("agents", null, async (u, p) => {
+  const all = u.permissions.includes("history.view") || u.permissions.includes("load.view_all"), s = loadScope(u, "l", 2), base = `from agent_runs r left join loads l on l.id=r.load_id left join users u on u.id=r.user_id where (r.user_id=$1 ${all ? "or true" : `or (l.id is not null and ${s.sql})`})`, params: unknown[] = all ? [u.id] : [u.id, ...s.params];
+  // Questions other people asked stay private to them, unless the viewer may see the full history.
+  const mine = u.permissions.includes("history.view") ? "" : " and (r.trace not like 'ask:%' or r.user_id=$1)", one = p.load ? ` and r.load_id=${Number(p.load) || 0}` : "", which = p.agent && p.agent in TEAM ? ` and r.agent='${p.agent}'` : "", qa = ["passed", "corrected", "held"].includes(p.qa) ? ` and r.qa='${p.qa}'` : "";
+  const rows = await query(`select r.id, r.trace, r.agent, r.task, r.load_id, l.ref load_ref, u.name person, r.worker, r.qa, r.qa_by, r.attempts, r.checks, r.notes, r.ms, r.created_at ${base}${mine}${one}${which}${qa} order by r.id desc limit ${p.load ? 60 : 120}`, params);
+  if (p.load) return { rows, team: TEAM };
+  const counts = await query(`select r.agent, count(*) n, count(*) filter (where r.qa='corrected') corrected, count(*) filter (where r.qa='held') held, count(*) filter (where r.worker='Claude') claude, max(r.created_at) last ${base}${mine} and r.created_at>now()-interval '7 days' group by r.agent`, params);
+  const total = counts.reduce((a, c) => ({ n: a.n + c.n, corrected: a.corrected + c.corrected, held: a.held + c.held }), { n: 0, corrected: 0, held: 0 });
+  return { connected: aiConnected(), team: Object.entries(TEAM).map(([key, t]) => ({ key, ...t, ...(key === "qa" ? { n: total.n, corrected: total.corrected, held: total.held, last: counts.map((c) => c.last).sort().at(-1) ?? null } : { n: 0, corrected: 0, held: 0, last: null, ...(counts.find((c) => c.agent === key) ?? {}) }) })), total, rows };
+});
